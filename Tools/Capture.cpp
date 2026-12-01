@@ -1,0 +1,448 @@
+#include "Collector/Trace.hpp"
+#include "Collector/SymbolEngine/Symbols.hpp"
+#include "CorrelationEngine/Scheduling.hpp"
+#include "MetricsEngine/Statistics.hpp"
+#include "SDK/TitanInstrumentation.hpp"
+#include "Shared/Utf.hpp"
+#include "StorageEngine/Archive.hpp"
+#include <objbase.h>
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <regex>
+#include <thread>
+
+namespace {
+std::stop_source stop_source;
+BOOL WINAPI console(DWORD type) {
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
+    stop_source.request_stop();
+    return TRUE;
+}
+
+std::string json(std::string_view value) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result = "\"";
+    for (unsigned char ch : value) {
+        if (ch == '"' || ch == '\\') result += '\\';
+        if (ch < 32) {
+            result += "\\u00";
+            result += hex[ch >> 4];
+            result += hex[ch & 15];
+        } else {
+            result += static_cast<char>(ch);
+        }
+    }
+    return result + '"';
+}
+
+std::string csv(std::string_view value) {
+    std::string result = "\"";
+    for (char ch : value) {
+        if (ch == '"') result += '"';
+        result += ch;
+    }
+    return result + '"';
+}
+
+std::string guid(const GUID& value) {
+    wchar_t result[40]{};
+    StringFromGUID2(value, result, static_cast<int>(std::size(result)));
+    return titan::utf8(result);
+}
+
+bool integer(std::wstring_view input, unsigned& result) {
+    const auto text = titan::utf8(input);
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
+enum class Format { summary, csv, json, perfetto };
+
+struct Arguments {
+    titan::TraceOptions trace;
+    std::wstring archive_input, archive_output, symbol_dir;
+    unsigned seconds{15}, pid{titan::unknown_id}, excluded_pid{titan::unknown_id};
+    std::vector<std::regex> process_rules, exclusions;
+    bool statistics{};
+    bool findings{};
+    Format format{};
+};
+
+int usage() {
+    std::cerr << "Usage: TitanCLI [--input trace.etl | --record new.etl] [--seconds N]\n"
+                 " [--archive new.titan | --archive-input trace.titan]\n"
+                 " [--symbol-dir DIRECTORY]\n"
+                 " [--mode lightweight|balanced|deep] [--stacks] [--circular] [--max-mb N] [--reorder-ms N]\n"
+                 " [--user-only] [--provider {GUID}] [--sdk] [--pid N] [--exclude-pid N]\n"
+                 " [--process REGEX] [--exclude-process REGEX]\n"
+                 " [--stats] [--findings] [--format summary|csv|json|perfetto]\n";
+    return 2;
+}
+
+bool parse(int argc, wchar_t** argv, Arguments& args) {
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view key = argv[i];
+        if (key == L"--user-only") args.trace.system = false;
+        else if (key == L"--stacks") args.trace.stack_sampling = true;
+        else if (key == L"--sdk") args.trace.providers.push_back(titan::instrumentation::provider);
+        else if (key == L"--circular") args.trace.circular = true;
+        else if (key == L"--stats") args.statistics = true;
+        else if (key == L"--findings") args.findings = true;
+        else {
+            if (++i == argc) return false;
+            const std::wstring_view value = argv[i];
+            if (key == L"--input") args.trace.input = value;
+            else if (key == L"--record") args.trace.recording = value;
+            else if (key == L"--archive") args.archive_output = value;
+            else if (key == L"--archive-input") args.archive_input = value;
+            else if (key == L"--symbol-dir") args.symbol_dir = value;
+            else if (key == L"--seconds") {
+                if (!integer(value, args.seconds) || !args.seconds || args.seconds > 86400) return false;
+            } else if (key == L"--pid") {
+                if (!integer(value, args.pid) || args.pid == titan::unknown_id) return false;
+            } else if (key == L"--exclude-pid") {
+                if (!integer(value, args.excluded_pid) || args.excluded_pid == titan::unknown_id) return false;
+            } else if (key == L"--process" || key == L"--exclude-process") {
+                if (value.empty() || value.size() > 256) return false;
+                auto& rules = key == L"--process" ? args.process_rules : args.exclusions;
+                if (rules.size() >= 32) return false;
+                try {
+                    rules.emplace_back(titan::utf8(value), std::regex::ECMAScript | std::regex::icase);
+                } catch (const std::regex_error&) {
+                    return false;
+                }
+            } else if (key == L"--max-mb") {
+                if (!integer(value, args.trace.max_recording_mb) || !args.trace.max_recording_mb) return false;
+            } else if (key == L"--reorder-ms") {
+                if (!integer(value, args.trace.reorder_ms) || args.trace.reorder_ms > 10'000) return false;
+            } else if (key == L"--provider") {
+                GUID id{};
+                if (FAILED(CLSIDFromString(argv[i], &id))) return false;
+                args.trace.providers.push_back(id);
+            } else if (key == L"--mode") {
+                using Mode = titan::TraceOptions::Mode;
+                if (value == L"lightweight") args.trace.mode = Mode::lightweight;
+                else if (value == L"balanced") args.trace.mode = Mode::balanced;
+                else if (value == L"deep") args.trace.mode = Mode::deep;
+                else return false;
+            } else if (key == L"--format") {
+                if (value == L"summary") args.format = Format::summary;
+                else if (value == L"csv") args.format = Format::csv;
+                else if (value == L"json") args.format = Format::json;
+                else if (value == L"perfetto") args.format = Format::perfetto;
+                else return false;
+            } else return false;
+        }
+    }
+    if (!args.symbol_dir.empty() && args.archive_input.empty() && args.trace.input.empty()) return false;
+    return args.archive_input.empty() ||
+        (args.trace.input.empty() && args.trace.recording.empty() && args.archive_output.empty());
+}
+
+class Presenter {
+public:
+    explicit Presenter(const Arguments& args) : args_(args) {
+        if (!args.symbol_dir.empty()) symbols_ = std::make_unique<titan::Symbols>(args.symbol_dir);
+        std::cout << std::setprecision(17);
+        if (args_.format == Format::csv)
+            std::cout << "raw,related_raw,seconds,kind,quality,pid,tid,cpu,opcode,version,event_id,provider,activity,value,module,symbol,symbol_source,name\n";
+        if (args_.format == Format::perfetto) std::cout << "{\"traceEvents\":[\n";
+        if (args_.format == Format::json) std::cout << "[\n";
+    }
+
+    void consume(const titan::Event& e) {
+        const auto observation = correlation_.consume(e);
+        auto pid = observation.running ? observation.running->process.id : e.pid;
+        if (pid == titan::unknown_id && e.tid != titan::unknown_id &&
+            (e.kind == titan::Kind::sample || e.kind == titan::Kind::disk_read ||
+             e.kind == titan::Kind::disk_write || e.kind == titan::Kind::thread_ready))
+            pid = correlation_.process_for_thread(e.tid, e.raw);
+        const auto [process_included, process_excluded] = process_selection(e, pid);
+        if ((args_.excluded_pid != titan::unknown_id && pid == args_.excluded_pid) ||
+            process_excluded ||
+            ((args_.pid != titan::unknown_id || !args_.process_rules.empty()) &&
+             !(pid != titan::unknown_id && pid == args_.pid) && !process_included)) return;
+        ++selected_;
+        if (args_.findings) investigate(e, observation);
+        if (args_.statistics) {
+            if (observation.ready_seconds) ready_.add(*observation.ready_seconds);
+            if (observation.instrumented_seconds) instrumented_.add(*observation.instrumented_seconds);
+            if (e.kind == titan::Kind::dpc && e.has_duration) dpc_.add(e.duration_seconds);
+            if (e.kind == titan::Kind::isr && e.has_duration) isr_.add(e.duration_seconds);
+            if (e.kind == titan::Kind::driver && e.has_duration) delivery_.add(e.duration_seconds);
+            if (e.kind == titan::Kind::sample) {
+                ++samples_;
+                if (!observation.module.empty()) {
+                    if (module_samples_.size() < 4096 || module_samples_.contains(observation.module))
+                        ++module_samples_[observation.module];
+                    else ++module_overflow_;
+                }
+            }
+        }
+        if (observation.running && observation.running->thread.id != 0) {
+            scheduled_ += observation.running->end - observation.running->begin;
+            ++intervals_;
+        }
+        const auto kind = titan::kind_name(e.kind);
+        std::optional<titan::Symbol> symbol;
+        if (symbols_ && !observation.module.empty()) {
+            ++symbol_attempts_;
+            symbol = symbols_->resolve(observation.module, observation.module_stamp,
+                observation.module_size, observation.module_rva);
+            if (symbol) ++symbol_resolved_;
+        }
+        if (args_.format == Format::csv) {
+            std::cout << e.raw << ',';
+            if (e.related_raw) std::cout << e.related_raw;
+            std::cout << ',' << e.seconds << ',' << csv(kind) << ',' << titan::record_quality(e) << ','
+                      << optional_id(e.pid, "") << ','
+                      << optional_id(e.tid, "") << ',' << optional_id(e.cpu, "") << ',' << unsigned(e.opcode) << ','
+                      << unsigned(e.version) << ',' << e.id << ',' << guid(e.provider) << ',' << guid(e.activity) << ',';
+            if (e.has_value) std::cout << e.value;
+            std::cout << ',' << csv(observation.module) << ',' << csv(symbol ? symbol->name : "") << ','
+                      << (symbol ? (symbol->export_only ? "PE export" : "PDB") : "") << ',' << csv(e.name) << '\n';
+        } else if (args_.format == Format::json) {
+            if (!first_) std::cout << ",\n";
+            first_ = false;
+            std::cout << "{\"raw\":\"" << e.raw << "\",\"seconds\":" << e.seconds << ",\"kind\":" << json(kind)
+                      << ",\"quality\":" << json(titan::record_quality(e))
+                      << ",\"pid\":" << optional_id(e.pid, "null") << ",\"tid\":" << optional_id(e.tid, "null")
+                      << ",\"cpu\":" << optional_id(e.cpu, "null") << ",\"opcode\":" << unsigned(e.opcode)
+                      << ",\"version\":" << unsigned(e.version) << ",\"eventId\":" << e.id
+                      << ",\"provider\":" << json(guid(e.provider)) << ",\"activity\":" << json(guid(e.activity))
+                      << ",\"relatedRaw\":" << (e.related_raw ? json(std::to_string(e.related_raw)) : "null")
+                      << ",\"name\":" << json(e.name) << ",\"module\":" << json(observation.module)
+                      << ",\"value\":" << (e.has_value ? std::to_string(e.value) : "null")
+                      << ",\"durationSeconds\":";
+            if (e.has_duration) std::cout << e.duration_seconds;
+            else std::cout << "null";
+            std::cout << ",\"instrumentedWallSeconds\":";
+            if (observation.instrumented_seconds) std::cout << *observation.instrumented_seconds;
+            else std::cout << "null";
+            if (e.kind == titan::Kind::driver) {
+                std::cout << ",\"driverSequence\":\"" << e.source_sequence
+                          << "\",\"driverFlags\":" << e.source_flags << ",\"driverStatus\":" << e.source_status
+                          << ",\"cpuGroup\":" << e.cpu_group << ",\"groupCpu\":" << e.cpu_number;
+            }
+            if (symbol) {
+                std::cout << ",\"symbol\":" << json(symbol->name) << ",\"symbolDisplacement\":"
+                          << symbol->displacement << ",\"symbolSource\":"
+                          << json(symbol->export_only ? "PE export" : "PDB");
+            }
+            std::cout << "}";
+        } else if (args_.format == Format::perfetto) {
+            if (!first_) std::cout << ",\n";
+            first_ = false;
+            if (const auto& interval = observation.running) {
+                std::cout << "{\"ph\":\"X\",\"name\":\"Running (reconstructed)\",\"pid\":"
+                          << (interval->process.id == titan::unknown_id ? 0 : interval->process.id)
+                          << ",\"tid\":" << interval->thread.id << ",\"ts\":" << interval->begin * 1e6
+                          << ",\"dur\":" << (interval->end - interval->begin) * 1e6
+                          << ",\"args\":{\"cpu\":" << interval->cpu << "}}";
+            } else if (observation.instrumented_seconds) {
+                const auto duration = *observation.instrumented_seconds;
+                std::cout << "{\"ph\":\"X\",\"name\":" << json(e.name)
+                          << ",\"pid\":" << (e.pid == titan::unknown_id ? 0 : e.pid)
+                          << ",\"tid\":" << (e.tid == titan::unknown_id ? 0 : e.tid)
+                          << ",\"ts\":" << (e.seconds - duration) * 1e6 << ",\"dur\":" << duration * 1e6 << "}";
+            } else {
+                std::cout << "{\"ph\":\"i\",\"s\":\"g\",\"name\":" << json(kind)
+                          << ",\"pid\":" << (e.pid == titan::unknown_id ? 0 : e.pid)
+                          << ",\"tid\":" << (e.tid == titan::unknown_id ? 0 : e.tid)
+                          << ",\"ts\":" << e.seconds * 1e6 << ",\"args\":{\"name\":" << json(e.name) << "}}";
+            }
+        }
+        if (!std::cout) throw std::ios_base::failure("export failed");
+    }
+
+    void finish(const titan::TraceStats& s) const {
+        if (args_.format == Format::perfetto) std::cout << "\n]}\n";
+        if (args_.format == Format::json) std::cout << "\n]\n";
+        std::cerr << "events=" << s.events << " selected=" << selected_ << " malformed=" << s.malformed
+                  << " clock=" << s.clock_type << " frequency=" << s.clock_frequency << " origin=" << s.origin
+                  << " out_of_order=" << s.out_of_order << " gaps=" << correlation_.gaps();
+        if (s.loss_known) std::cerr << " events_lost=" << s.events_lost << " buffers_lost=" << s.buffers_lost;
+        else std::cerr << " events_lost=unavailable buffers_lost=unavailable";
+        if (s.partial_recording) std::cerr << " archive=partial";
+        if (s.retention_evicted) std::cerr << " retention_evicted=" << s.retention_evicted;
+        if (s.reorder_forced) std::cerr << " reorder_forced=" << s.reorder_forced;
+        if (s.late_delivered) std::cerr << " late_delivered=" << s.late_delivered;
+        if (symbols_) std::cerr << " symbols_resolved=" << symbol_resolved_ << " symbol_attempts=" << symbol_attempts_;
+        if (findings_ > 50) std::cerr << " additional_findings=" << findings_ - 50;
+        if (intervals_) std::cerr << " reconstructed_scheduled_seconds=" << scheduled_
+                                  << " intervals=" << intervals_;
+        std::cerr << '\n';
+        if (args_.statistics) {
+            ready_.print("RECONSTRUCTED ready delay");
+            instrumented_.print("DIRECTLY MEASURED instrumented wall duration");
+            dpc_.print("DIRECTLY MEASURED DPC elapsed duration");
+            isr_.print("DIRECTLY MEASURED ISR elapsed duration");
+            delivery_.print("DIRECTLY MEASURED callback to ETW delivery");
+            print_samples();
+        }
+    }
+
+private:
+    void investigate(const titan::Event& e, const titan::Observation& observed) {
+        using titan::Kind;
+        const char* rule = nullptr;
+        double duration = 0;
+        if (e.kind == Kind::loss) rule = "ETW loss marker";
+        else if (observed.gap) rule = "Scheduler or correlation discontinuity";
+        else if (observed.ready_seconds && *observed.ready_seconds >= .005) {
+            rule = "Ready delay at or above 5 ms";
+            duration = *observed.ready_seconds;
+        } else if ((e.kind == Kind::dpc || e.kind == Kind::isr) && e.has_duration && e.duration_seconds >= .0001) {
+            rule = "DPC or ISR elapsed duration at or above 100 us";
+            duration = e.duration_seconds;
+        } else if (observed.instrumented_seconds && *observed.instrumented_seconds >= .1) {
+            rule = "Instrumented elapsed duration at or above 100 ms";
+            duration = *observed.instrumented_seconds;
+        }
+        if (!rule || ++findings_ > 50) return;
+        std::cerr << "Finding " << rule << " raw=" << e.raw << " provider=" << guid(e.provider)
+                  << " eventId=" << e.id << " opcode=" << unsigned(e.opcode);
+        if (duration) std::cerr << " seconds=" << duration;
+        std::cerr << '\n';
+    }
+
+    struct Series {
+        std::vector<double> seconds;
+        std::uint64_t total{};
+
+        void add(double value) {
+            ++total;
+            if (seconds.size() < 100'000) seconds.push_back(value);
+        }
+
+        void print(const char* label) const {
+            if (const auto distribution = titan::distribution(seconds)) {
+                const auto& d = *distribution;
+                std::cerr << label << " seconds n=" << seconds.size() << " observed=" << total
+                          << (seconds.size() < total ? " partial prefix" : "")
+                          << " exact nearest-rank min=" << d.minimum << " max=" << d.maximum
+                          << " mean=" << d.mean << " pop_stddev=" << d.population_stddev
+                          << " p50=" << d.p50 << " p75=" << d.p75 << " p90=" << d.p90
+                          << " p95=" << d.p95 << " p99=" << d.p99 << " p99.9=" << d.p999 << '\n';
+            }
+        }
+    };
+
+    void print_samples() const {
+        if (!samples_) return;
+        std::vector<std::pair<std::uint64_t, std::string_view>> ranked;
+        std::uint64_t known = module_overflow_;
+        for (const auto& [module, count] : module_samples_) {
+            ranked.emplace_back(count, module);
+            known += count;
+        }
+        std::ranges::sort(ranked, std::greater<>{});
+        std::cerr << "SAMPLED leaf instruction module total=" << samples_
+                  << " attributed=" << known << " unknown=" << samples_ - known << '\n';
+        for (std::size_t i = 0; i < (std::min)(ranked.size(), std::size_t{20}); ++i)
+            std::cerr << ranked[i].first << ' ' << json(ranked[i].second) << '\n';
+    }
+
+    struct Selection {
+        std::int64_t raw{};
+        bool include{}, exclude{};
+    };
+
+    std::pair<bool, bool> process_selection(const titan::Event& event, std::uint32_t pid) {
+        if (args_.process_rules.empty() && args_.exclusions.empty()) return {};
+        if (event.kind == titan::Kind::loss) selected_processes_.clear();
+        if (event.kind == titan::Kind::process_start && pid != titan::unknown_id &&
+            (!event.rundown || !selected_processes_.contains(pid))) {
+            const auto limited = event.name.substr(0, 256);
+            const auto matches = [&](const auto& rules) {
+                return !limited.empty() && std::ranges::any_of(rules, [&](const auto& pattern) {
+                    return std::regex_search(limited, pattern);
+                });
+            };
+            if (selected_processes_.size() == 65536 && !selected_processes_.contains(pid))
+                selected_processes_.clear();
+            selected_processes_[pid] = Selection{event.raw, matches(args_.process_rules), matches(args_.exclusions)};
+        }
+        const auto match = selected_processes_.find(pid);
+        if (match == selected_processes_.end() || event.raw < match->second.raw) return {};
+        const auto result = std::pair{match->second.include, match->second.exclude};
+        if (event.kind == titan::Kind::process_end) selected_processes_.erase(match);
+        return result;
+    }
+
+    static std::string optional_id(std::uint32_t id, const char* missing) {
+        return id == titan::unknown_id ? missing : std::to_string(id);
+    }
+    const Arguments& args_;
+    titan::Correlation correlation_;
+    std::unique_ptr<titan::Symbols> symbols_;
+    std::uint64_t symbol_attempts_{}, symbol_resolved_{};
+    std::uint64_t findings_{};
+    std::unordered_map<std::uint32_t, Selection> selected_processes_;
+    std::unordered_map<std::string, std::uint64_t> module_samples_;
+    Series ready_, instrumented_, dpc_, isr_, delivery_;
+    std::uint64_t samples_{}, module_overflow_{};
+    std::uint64_t selected_{}, intervals_{};
+    double scheduled_{};
+    bool first_{true};
+};
+}
+
+int wmain(int argc, wchar_t** argv) {
+    Arguments args;
+    if (!parse(argc, argv, args)) return usage();
+    SetConsoleCtrlHandler(console, TRUE);
+    std::jthread timer;
+    if (args.trace.input.empty() && args.archive_input.empty()) {
+        timer = std::jthread([&](std::stop_token token) {
+            std::mutex mutex;
+            std::unique_lock lock(mutex);
+            std::condition_variable_any signal;
+            signal.wait_for(lock, token, std::chrono::seconds(args.seconds), [] { return false; });
+            if (!token.stop_requested()) stop_source.request_stop();
+        });
+    }
+    titan::TraceStats stats;
+    DWORD status = ERROR_SUCCESS;
+    try {
+        std::unique_ptr<titan::ArchiveWriter> archive;
+        if (!args.archive_output.empty()) {
+            archive = std::make_unique<titan::ArchiveWriter>(args.archive_output,
+                std::uint64_t{args.trace.max_recording_mb} * 1024 * 1024, args.trace.circular);
+        }
+        Presenter view(args);
+        std::exception_ptr failure;
+        const auto sink = [&](const titan::Event& event) {
+            try {
+                if (archive) archive->append(event);
+                view.consume(event);
+            } catch (...) {
+                failure = std::current_exception();
+                throw;
+            }
+        };
+        if (!args.archive_input.empty()) {
+            stats = titan::replay_archive(args.archive_input, sink, stop_source.get_token());
+        } else {
+            status = titan::run_trace(args.trace, sink, stop_source.get_token(), stats);
+        }
+        if (failure) std::rethrow_exception(failure);
+        if (archive && status == ERROR_SUCCESS && (args.trace.input.empty() || !stop_source.stop_requested()))
+            archive->finish(stats);
+        view.finish(stats);
+    } catch (const std::exception& failure) {
+        std::cerr << failure.what() << '\n';
+        status = ERROR_GEN_FAILURE;
+    }
+    SetConsoleCtrlHandler(console, FALSE);
+    if (status != ERROR_SUCCESS) std::cerr << "Trace failed, Windows status " << status << '\n';
+    return status == ERROR_SUCCESS && std::cout ? 0 : 1;
+}
+

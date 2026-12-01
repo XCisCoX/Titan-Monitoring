@@ -1,0 +1,9 @@
+/build*/
+/.vs/
+/out/
+*.user
+*.etl
+!Documentation/Samples/*.etl
+*.titan
+imgui.ini
+

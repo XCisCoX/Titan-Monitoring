@@ -1,0 +1,266 @@
+#include "TitanInternal.h"
+
+TITAN_CONTEXT Titan;
+
+DECLARE_CONST_UNICODE_STRING(TitanDeviceName, L"\\Device\\TitanMonitor");
+DECLARE_CONST_UNICODE_STRING(TitanLinkName, L"\\DosDevices\\Global\\TitanMonitor");
+
+/* Device-specific security class. */
+static const GUID TitanSecurityClass = {
+    0x7d36be69, 0x9195, 0x4ab4, {0xa8, 0xbb, 0xe7, 0x78, 0x47, 0x76, 0x55, 0x0d}
+};
+
+DRIVER_INITIALIZE DriverEntry;
+DRIVER_UNLOAD TitanUnload;
+DRIVER_DISPATCH TitanDispatch;
+DRIVER_DISPATCH TitanUnsupported;
+
+static NTSTATUS TitanFinish(PIRP Irp, NTSTATUS Status, ULONG_PTR Written)
+{
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = Written;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+static PFILE_OBJECT TitanOwner(VOID)
+{
+    return InterlockedCompareExchangePointer(&Titan.Owner, NULL, NULL);
+}
+
+static NTSTATUS TitanOpen(PFILE_OBJECT File)
+{
+    if (File->FileName.Length != 0 || File->RelatedFileObject != NULL) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if (ReadAcquire(&Titan.Closing) != 0) {
+        return STATUS_DELETE_PENDING;
+    }
+
+    if (InterlockedCompareExchangePointer(&Titan.Owner, File, NULL) != NULL) {
+        return STATUS_SHARING_VIOLATION;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID TitanDisconnect(PFILE_OBJECT File)
+{
+    if (TitanOwner() == File) {
+        ULONG next = TitanEpoch(TitanCaptureState()) + 1u;
+        if (next == 0) {
+            next = 1;
+        }
+        InterlockedExchange64(&Titan.Capture, (LONG64)((UINT64)next << 32));
+        InterlockedExchangePointer(&Titan.Owner, NULL);
+    }
+}
+
+static VOID TitanQuery(TITAN_DRIVER_HEALTH *Health)
+{
+    RtlZeroMemory(Health, sizeof(*Health));
+    Health->version = TITAN_DRIVER_VERSION;
+    Health->size = sizeof(*Health);
+    Health->known_mask = TITAN_MASK_ALL;
+    Health->available_mask = Titan.Available;
+    Health->enabled_mask = (ULONG)TitanCaptureState();
+    Health->shard_count = Titan.ShardCount;
+    Health->capacity = Titan.ShardCount * TITAN_SLOT_COUNT;
+    Health->queued = TitanQueued();
+    Health->qpc_frequency = (UINT64)Titan.QpcFrequency.QuadPart;
+    Health->qpc_now = (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+    Health->attempts = (UINT64)ReadAcquire64(&Titan.Attempts);
+    Health->enqueued = (UINT64)ReadAcquire64(&Titan.Enqueued);
+    Health->dropped_full = (UINT64)ReadAcquire64(&Titan.DroppedFull);
+    Health->dropped_busy = (UINT64)ReadAcquire64(&Titan.DroppedBusy);
+    Health->discarded_session = (UINT64)ReadAcquire64(&Titan.DiscardedSession);
+    Health->process_status = Titan.ProcessStatus;
+    Health->thread_status = Titan.ThreadStatus;
+    Health->image_status = Titan.ImageStatus;
+    Health->registry_status = Titan.RegistryStatus;
+}
+
+static NTSTATUS TitanConfigure(ULONG Mask, UINT64 Capture)
+{
+    if ((Mask & ~((ULONG)TITAN_MASK_ALL)) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ((Mask & ~Titan.Available) != 0) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    UINT64 replacement = (Capture & 0xFFFFFFFF00000000ULL) | Mask;
+    return InterlockedCompareExchange64(&Titan.Capture, (LONG64)replacement, (LONG64)Capture) ==
+           (LONG64)Capture ? STATUS_SUCCESS : STATUS_FILE_CLOSED;
+}
+
+static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written)
+{
+    ULONG code = Stack->Parameters.DeviceIoControl.IoControlCode;
+    ULONG input = Stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG output = Stack->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID buffer = Irp->AssociatedIrp.SystemBuffer;
+    UINT64 capture = TitanCaptureState();
+
+    if (TitanOwner() != Stack->FileObject || Stack->FileObject == NULL) {
+        return STATUS_FILE_CLOSED;
+    }
+    NTSTATUS access = IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA | FILE_WRITE_DATA);
+    if (!NT_SUCCESS(access)) {
+        return access;
+    }
+    if (code != TITAN_IOCTL_QUERY && code != TITAN_IOCTL_CONFIGURE && code != TITAN_IOCTL_READ) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    if (input != sizeof(TITAN_DRIVER_REQUEST) || buffer == NULL) {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    TITAN_DRIVER_REQUEST request;
+    RtlCopyMemory(&request, buffer, sizeof(request));
+    if (request.size != sizeof(request) || request.reserved != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (request.version != TITAN_DRIVER_VERSION &&
+        !(code == TITAN_IOCTL_QUERY && request.version == 0)) {
+        return STATUS_REVISION_MISMATCH;
+    }
+
+    switch (code) {
+    case TITAN_IOCTL_QUERY:
+        if (request.arg != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (output < sizeof(TITAN_DRIVER_HEALTH)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        TitanQuery(buffer);
+        *Written = sizeof(TITAN_DRIVER_HEALTH);
+        return STATUS_SUCCESS;
+    case TITAN_IOCTL_CONFIGURE:
+        return output == 0 ? TitanConfigure(request.arg, capture) : STATUS_INVALID_PARAMETER;
+    case TITAN_IOCTL_READ: {
+        if (request.arg == 0 || request.arg > TITAN_DRIVER_MAX_BATCH) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (output < sizeof(TITAN_DRIVER_BATCH) + request.arg * sizeof(TITAN_DRIVER_EVENT)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        TITAN_DRIVER_BATCH *batch = buffer;
+        ULONG epoch = TitanEpoch(capture);
+        batch->count = TitanReadBatch(epoch, (TITAN_DRIVER_EVENT *)(batch + 1), request.arg);
+        batch->event_size = sizeof(TITAN_DRIVER_EVENT);
+        batch->size = sizeof(*batch);
+        batch->version = TITAN_DRIVER_VERSION;
+        batch->epoch = epoch;
+        batch->qpc_now = (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+        *Written = sizeof(*batch) + batch->count * sizeof(TITAN_DRIVER_EVENT);
+        return STATUS_SUCCESS;
+    }
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS TitanUnsupported(PDEVICE_OBJECT Device, PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(Device);
+    return TitanFinish(Irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+}
+
+_Use_decl_annotations_
+NTSTATUS TitanDispatch(PDEVICE_OBJECT Device, PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(Device);
+    if (!ExAcquireRundownProtection(&Titan.Rundown)) {
+        return TitanFinish(Irp, STATUS_DELETE_PENDING, 0);
+    }
+
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    ULONG_PTR written = 0;
+    NTSTATUS status;
+    switch (stack->MajorFunction) {
+    case IRP_MJ_CREATE:
+        status = TitanOpen(stack->FileObject);
+        if (NT_SUCCESS(status)) {
+            written = FILE_OPENED;
+        }
+        break;
+    case IRP_MJ_CLEANUP:
+        TitanDisconnect(stack->FileObject);
+        status = STATUS_SUCCESS;
+        break;
+    case IRP_MJ_CLOSE:
+        status = STATUS_SUCCESS;
+        break;
+    case IRP_MJ_DEVICE_CONTROL:
+        if (!TitanTryGate(&Titan.ConsumerGate)) {
+            status = STATUS_DEVICE_BUSY;
+            break;
+        }
+        status = TitanControl(Irp, stack, &written);
+        TitanReleaseGate(&Titan.ConsumerGate);
+        break;
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    ExReleaseRundownProtection(&Titan.Rundown);
+    return TitanFinish(Irp, status, written);
+}
+
+_Use_decl_annotations_
+VOID TitanUnload(PDRIVER_OBJECT Driver)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    InterlockedExchange(&Titan.Closing, 1);
+    IoDeleteSymbolicLink((PUNICODE_STRING)&TitanLinkName);
+    TitanRemoveSources();
+    ExWaitForRundownProtectionRelease(&Titan.Rundown);
+    IoDeleteDevice(Titan.Device);
+    TitanFreeBuffers();
+}
+
+_Use_decl_annotations_
+NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
+{
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    ExInitializeRundownProtection(&Titan.Rundown);
+    Titan.Capture = 1LL << 32;
+    (VOID)KeQueryPerformanceCounter(&Titan.QpcFrequency);
+    NTSTATUS status = TitanAllocateBuffers();
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) {
+        Driver->MajorFunction[i] = TitanUnsupported;
+    }
+    Driver->MajorFunction[IRP_MJ_CREATE] = TitanDispatch;
+    Driver->MajorFunction[IRP_MJ_CLEANUP] = TitanDispatch;
+    Driver->MajorFunction[IRP_MJ_CLOSE] = TitanDispatch;
+    Driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = TitanDispatch;
+    Driver->DriverUnload = TitanUnload;
+
+    status = IoCreateDeviceSecure(Driver, 0, (PUNICODE_STRING)&TitanDeviceName,
+                                  TITAN_DRIVER_DEVICE_TYPE, FILE_DEVICE_SECURE_OPEN,
+                                  TRUE, &SDDL_DEVOBJ_SYS_ALL, &TitanSecurityClass, &Titan.Device);
+    if (!NT_SUCCESS(status)) {
+        TitanFreeBuffers();
+        return status;
+    }
+
+    status = IoCreateSymbolicLink((PUNICODE_STRING)&TitanLinkName,
+                                 (PUNICODE_STRING)&TitanDeviceName);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(Titan.Device);
+        TitanFreeBuffers();
+        return status;
+    }
+
+    TitanRegisterSources(Driver, RegistryPath);
+    Titan.Device->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}

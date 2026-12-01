@@ -1,0 +1,40 @@
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = %Titan%
+DriverVer = 12/01/2026,0.1.0.0
+CatalogFile = TitanMonitor.cat
+PnpLockdown = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = TitanCopy
+
+[DefaultInstall.NTamd64.Services]
+AddService = TitanMonitor,0,TitanService
+
+[DestinationDirs]
+TitanCopy = 13
+
+[SourceDisksNames]
+1 = %MediaName%
+
+[SourceDisksFiles]
+TitanMonitor.sys = 1
+
+[TitanCopy]
+TitanMonitor.sys
+
+[TitanService]
+DisplayName = %DisplayName%
+Description = %Description%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\TitanMonitor.sys
+
+[Strings]
+Titan = "TITAN Kernel Observatory"
+MediaName = "TITAN driver package"
+DisplayName = "TITAN Observability Driver"
+Description = "Optional lifecycle telemetry for the TITAN collector"

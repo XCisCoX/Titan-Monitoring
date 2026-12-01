@@ -1,0 +1,96 @@
+[CmdletBinding()]
+param(
+    [string] $StageDirectory = (Join-Path $PSScriptRoot '..\build\package'),
+    [string] $OutputFile = (Join-Path $PSScriptRoot '..\build\TITAN-Setup-x64.exe'),
+    [string] $MakeNsis = 'makensis.exe',
+    [string] $DriverPackage,
+    [string] $TestCertificate
+)
+
+$ErrorActionPreference = 'Stop'
+$stage = (Resolve-Path -LiteralPath $StageDirectory).Path
+$output = [IO.Path]::GetFullPath($OutputFile)
+$compiler = (Get-Command $MakeNsis -CommandType Application).Source
+
+foreach ($name in @('TitanDashboard', 'TitanService', 'TitanCollector', 'TitanCLI', 'TitanBenchmark', 'TitanDriverSetup')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage "bin\$name.exe") -PathType Leaf)) {
+        throw "The staged package is missing bin\$name.exe. Build TITAN and run cmake --install first."
+    }
+}
+
+# Generate matched extraction/removal lists so user-created files are preserved.
+function Escape-Nsis([string] $value) {
+    if ($value -match '[\r\n"]') { throw 'NSIS paths cannot contain quotes or line breaks.' }
+    return $value.Replace('$', '$$')
+}
+
+$install = [Collections.Generic.List[string]]::new()
+$remove = [Collections.Generic.List[string]]::new()
+$directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($subdir in @('bin', 'Documentation', 'licenses')) {
+    $payload = Join-Path $stage $subdir
+    if (-not (Test-Path -LiteralPath $payload -PathType Container)) { continue }
+    foreach ($item in (Get-ChildItem -LiteralPath $payload -File -Recurse | Sort-Object FullName)) {
+        $relative = $item.FullName.Substring($stage.Length + 1)
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Payload is a reparse point: $relative" }
+        $folder = Split-Path $relative -Parent
+        $install.Add(('  SetOutPath "$INSTDIR\{0}"' -f (Escape-Nsis $folder)))
+        $install.Add(('  File "{0}"' -f (Escape-Nsis $item.FullName)))
+        $install.Add('  IfErrors copy_failed')
+        $remove.Add(('  Delete /REBOOTOK "$INSTDIR\{0}"' -f (Escape-Nsis $relative)))
+        while ($folder) {
+            [void]$directories.Add($folder)
+            $folder = Split-Path $folder -Parent
+        }
+    }
+}
+foreach ($folder in ($directories | Sort-Object Length -Descending)) {
+    $remove.Add(('  RMDir /REBOOTOK "$INSTDIR\{0}"' -f (Escape-Nsis $folder)))
+}
+$definitions = @()
+if ($TestCertificate -and -not $DriverPackage) { throw 'A test certificate requires an embedded driver package.' }
+if ($DriverPackage) {
+    $driver = (Resolve-Path -LiteralPath $DriverPackage).Path
+    $preflight = 'verify'
+    if ($TestCertificate) {
+        $certFile = (Resolve-Path -LiteralPath $TestCertificate).Path
+        $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certFile)
+        try {
+            $untrustedRoot = [ComponentModel.Win32Exception]::new(-2146762487).Message
+            foreach ($name in @('TitanMonitor.sys', 'TitanMonitor.cat')) {
+                $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $driver $name)
+                if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
+                    ($signature.Status -ne 'Valid' -and $signature.StatusMessage -ne $untrustedRoot)) {
+                    throw "$name failed signature verification with the selected test certificate."
+                }
+            }
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([IO.File]::ReadAllBytes((Join-Path $driver 'TitanMonitor.cat')))
+            $cms.CheckSignature($true)
+        } finally {
+            $cert.Dispose()
+        }
+        $definitions += ('!define TITAN_TEST_CERT "{0}"' -f (Escape-Nsis $certFile))
+        $definitions += ('!define TITAN_TEST_CERT_SHA256 "{0}"' -f (Get-FileHash -LiteralPath $certFile -Algorithm SHA256).Hash)
+        $preflight = 'verify-test'
+    }
+    & (Join-Path $stage 'bin\TitanDriverSetup.exe') $preflight $driver
+    if ($LASTEXITCODE -ne 0) { throw 'The signed driver package failed preflight.' }
+    $definitions += ('!define TITAN_EMBED_DRIVER "{0}"' -f (Escape-Nsis $driver))
+}
+
+$parent = Split-Path $output -Parent
+New-Item -ItemType Directory -Force -Path $parent | Out-Null
+$include = Join-Path $parent ("TitanPayload-{0}.nsh" -f [Guid]::NewGuid().ToString('N'))
+try {
+    @($definitions; '!macro InstallPayload'; $install; '!macroend'; '!macro RemovePayload'; $remove; '!macroend') |
+        Set-Content -LiteralPath $include -Encoding utf8
+    & $compiler "/DOUTPUT=$output" "/DPAYLOAD=$include" (Join-Path $PSScriptRoot 'TitanSetup.nsi')
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $output -PathType Leaf)) {
+        throw "NSIS failed to build the installer ($LASTEXITCODE)."
+    }
+    Get-Item -LiteralPath $output
+} finally {
+    if (Test-Path -LiteralPath $include) { Remove-Item -LiteralPath $include }
+}
+
