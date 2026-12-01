@@ -206,15 +206,17 @@ ULONG WINAPI buffer(PEVENT_TRACE_LOGFILEW file) noexcept {
     return !receiver.failed && (receiver.live || !receiver.token.stop_requested());
 }
 
-ULONG flags(TraceOptions::Mode mode) {
+ULONG flags(TraceOptions::Mode mode, bool interrupt_timing) {
     ULONG result = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD;
     if (mode != TraceOptions::Mode::lightweight) {
         result |= EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_DISPATCHER | EVENT_TRACE_FLAG_PROFILE |
             EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_FILE_IO | EVENT_TRACE_FLAG_FILE_IO |
             EVENT_TRACE_FLAG_FILE_IO_INIT | EVENT_TRACE_FLAG_NETWORK_TCPIP;
     }
+    if (interrupt_timing || mode == TraceOptions::Mode::deep)
+        result |= EVENT_TRACE_FLAG_DPC | EVENT_TRACE_FLAG_INTERRUPT;
     if (mode == TraceOptions::Mode::deep) {
-        result |= EVENT_TRACE_FLAG_DPC | EVENT_TRACE_FLAG_INTERRUPT | EVENT_TRACE_FLAG_REGISTRY |
+        result |= EVENT_TRACE_FLAG_REGISTRY |
             EVENT_TRACE_FLAG_MEMORY_PAGE_FAULTS | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS |
             EVENT_TRACE_FLAG_VIRTUAL_ALLOC;
     }
@@ -243,7 +245,7 @@ ULONG start(Session& session, const TraceOptions& options) {
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     if (options.system) {
         props.LogFileMode |= system_logger_mode;
-        props.EnableFlags = flags(options.mode);
+        props.EnableFlags = flags(options.mode, options.interrupt_timing);
     }
     if (options.recording.empty()) {
         props.LogFileNameOffset = 0;

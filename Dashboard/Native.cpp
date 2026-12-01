@@ -251,12 +251,33 @@ std::optional<std::wstring> choose_file(HWND owner, FileDialog purpose) {
     dialog.lpstrFile = path.data();
     dialog.nMaxFile = static_cast<DWORD>(path.size());
     dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    const bool csv = purpose == FileDialog::export_csv;
-    dialog.lpstrFilter = csv ? L"CSV files (*.csv)\0*.csv\0\0" : L"ETW trace files (*.etl)\0*.etl\0All files\0*.*\0\0";
-    dialog.lpstrDefExt = csv ? L"csv" : L"etl";
-    BOOL accepted{};
-    if (purpose == FileDialog::open_trace) {
+    dialog.lpstrFilter = L"ETW trace files (*.etl)\0*.etl\0All files\0*.*\0\0";
+    dialog.lpstrDefExt = L"etl";
+    switch (purpose) {
+    case FileDialog::open_trace:
         dialog.lpstrFilter = L"TITAN and ETW recordings\0*.titan;*.etl\0All files\0*.*\0\0";
+        break;
+    case FileDialog::export_csv:
+        dialog.lpstrFilter = L"CSV files (*.csv)\0*.csv\0\0";
+        dialog.lpstrDefExt = L"csv";
+        break;
+    case FileDialog::open_packet:
+        dialog.lpstrFilter = L"Packet captures (*.pcap, *.pcapng)\0*.pcap;*.pcapng\0\0";
+        dialog.lpstrDefExt = L"pcap";
+        break;
+    case FileDialog::save_packet:
+        dialog.lpstrFilter = L"Packet capture (*.pcap)\0*.pcap\0\0";
+        dialog.lpstrDefExt = L"pcap";
+        break;
+    case FileDialog::tls_key_log:
+        dialog.lpstrFilter = L"Key log files\0*.log;*.txt;*.keys;*.keylog\0All files\0*.*\0\0";
+        dialog.lpstrDefExt = nullptr;
+        break;
+    case FileDialog::record_trace:
+        break;
+    }
+    BOOL accepted{};
+    if (purpose == FileDialog::open_trace || purpose == FileDialog::open_packet || purpose == FileDialog::tls_key_log) {
         dialog.Flags |= OFN_FILEMUSTEXIST;
         accepted = GetOpenFileNameW(&dialog);
     } else {
@@ -283,7 +304,7 @@ void set_theme(HWND window, bool dark) {
     DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
 }
 
-int run_native(HINSTANCE instance, const std::function<void(HWND)>& frame,
+int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)>& frame,
                std::chrono::milliseconds smoke_duration) {
     ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSEXW class_info{};
@@ -373,7 +394,7 @@ int run_native(HINSTANCE instance, const std::function<void(HWND)>& frame,
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        frame(window);
+        frame(window, renderer.device.Get());
         ImGui::Render();
         renderer.clear();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

@@ -3,18 +3,22 @@
 ## Executed locally
 
 - Native x64 Release build using CMake, Ninja, GCC 16.2.0 and MinGW-w64. All five requested user-mode executables linked.
-- All five CTest checks passed. They cover statistics, scheduler and span logic, protocol layout/constants, DbgHelp export resolution and mismatched image rejection, real ETL import and SQLite/Zstandard archive round-trip with matching JSON. The archive test also replayed committed blocks after a writer exited before sealing.
+- The automated suite covers statistics, scheduler and span logic, live-feed encoding and address redaction, driver protocol layout/constants, DbgHelp export resolution and mismatched image rejection, real ETL import, SQLite/Zstandard archive round-trip, process actions, and a native TLS 1.3 test vector. The archive test also replayed committed blocks after a writer exited before sealing.
 - The 19-record PerfView fixture exported a parseable Perfetto trace-event JSON with 19 entries.
 - Native DX11 dashboard smoke ran ETL and compressed archive replay and exited successfully after rendering.
 - PowerShell parsed all four installer and removal scripts without syntax errors.
 - A public 418,366-record Microsoft trace replayed with zero malformed recognized records and zero ETW losses reported in its file metadata. Complete and circular compressed replay both reconciled with the input record count.
 - TitanBenchmark ran four workers and verified 16 MiB of scratch file writes and reads.
 - The optional C17 driver compiled and linked with MSVC 14.44 and WDK 26100 using direct tool invocations. Compiler flags included `/W4 /WX`. InfVerif `/w` passed. Inf2Cat generated an unsigned catalog for Windows 10 and 11 x64 target families.
-- Live system and user-provider ETW attempts from the unelevated host returned Windows status 5. The capture failure was surfaced to callers.
+- Direct ETW control from the unelevated dashboard originally returned Windows status 5. After switching the installed dashboard to the LocalSystem service feed, a smoke test verified an unelevated process token, physical disk activity, process-attributed file and localhost TCP transfers, and nonzero driver CPU samples. TitanService and the test-signed TitanMonitor were running.
+- The process action test exercised suspension and resumption of a controlled child process and its primary thread, including identity validation and release of TITAN's suspend increments on clean shutdown. The installed unelevated process details view reported live thread data, physical disk writes and write IOPS, and TCP send and receive activity from a controlled host workload.
+- The installed unelevated driver details view displayed live attributed sample offsets for the Windows kernel image. Driver stop was not exercised on the host.
+- Packet inspection opened classic PCAP and PCAPNG fixtures and rejected a truncated capture. The process ownership filter passed a controlled IPv4 and IPv6 loopback TCP test, including stale-identity rejection. Live packet capture remains unverified because Npcap is unavailable on this host.
+- TITAN's native decoder authenticated TLS 1.2 records and recovered an HTTP request and response from a PCAPNG fixture with embedded session keys. It also recovered application data from a TLS 1.3 PCAP with a separate key log and authenticated no records from that PCAP when the keys were omitted. Native crypto vectors verified both AES-GCM key sizes, TLS 1.3 key updates and rejection of an invalid authentication tag.
 
 ## Remaining release gates
 
-The standard WDK MSBuild solution and GitHub Actions workflow were authored locally. The executed driver build used direct tool invocations, and hosted CI has yet to run. The signed driver, Driver Verifier, WDK runtime/static analysis, kernel I/O validation, SCM recovery, malformed IOCTL stress, HVCI coexistence, protected-process coverage and cross-version validation need an isolated Windows VM. No driver or service was installed on the host.
+The standard WDK MSBuild solution and GitHub Actions workflow were authored locally. The executed driver build used direct tool invocations, and hosted CI has yet to run. Driver Verifier, WDK runtime/static analysis, kernel I/O validation, SCM recovery, malformed IOCTL stress, HVCI coexistence, protected-process coverage and cross-version validation remain release gates for an isolated Windows VM.
 
 On an isolated VM, use a properly signed package and run `TitanDriverProtocolTests --live` as LocalSystem while the collector service is stopped. Exercise repeated disconnect, service restart and unload under Driver Verifier. Collect parallel traces from WPA/WPR and TITAN for controlled workloads and compare time intervals, counts, attribution and overhead before marking the relevant phases complete.
 

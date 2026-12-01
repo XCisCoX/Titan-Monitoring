@@ -1,4 +1,5 @@
 #include "Dashboard/ProcessActions.hpp"
+#include "Dashboard/ExecutionActions.hpp"
 #include <iostream>
 #include <string>
 
@@ -18,7 +19,7 @@ int wmain(int argc, wchar_t**) {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(image, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+    if (!CreateProcessW(image, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                         nullptr, nullptr, &startup, &process)) return fail("could not start fixture child");
     struct Close {
         PROCESS_INFORMATION info;
@@ -28,6 +29,38 @@ int wmain(int argc, wchar_t**) {
             CloseHandle(info.hThread);
         }
     } close{process};
+    const auto identity = process_identity(process.dwProcessId);
+    const auto thread = thread_identity(process.dwProcessId, process.dwThreadId);
+    const auto self = process_identity(GetCurrentProcessId());
+    if (!identity || !thread || !self || thread->process != *identity)
+        return fail("fixture process/thread identity unavailable");
+    {
+        ExecutionActions controls;
+        if (controls.suspend(*self).error != ERROR_INVALID_PARAMETER)
+            return fail("self suspension was not rejected");
+        if (controls.suspend(ProcessIdentity{identity->pid, identity->creation + 1}).error != ERROR_NOT_FOUND)
+            return fail("stale process suspension was not rejected");
+        auto stale_thread = *thread;
+        ++stale_thread.creation_time;
+        if (controls.suspend(stale_thread).error != ERROR_NOT_FOUND)
+            return fail("stale thread suspension was not rejected");
+        const auto all = controls.suspend(*identity);
+        const auto one = controls.suspend(*thread);
+        if (!all || all.affected_threads == 0 || !one || one.affected_threads != 1 ||
+            !controls.owns_suspend(*identity) || !controls.owns_suspend(*thread))
+            return fail("process and thread suspension did not track owned increments");
+        const auto resumed = controls.resume(*thread);
+        if (!resumed || resumed.affected_threads != 1 || resumed.remaining_owned_increments != 0 ||
+            controls.owns_suspend(*thread) || !controls.owns_suspend(*identity))
+            return fail("thread resume did not release its own increment");
+        const auto process_resumed = controls.resume(*identity);
+        if (!process_resumed || process_resumed.affected_threads != all.affected_threads ||
+            controls.owns_suspend(*identity))
+            return fail("process resume did not release its thread increments");
+        if (!controls.suspend(*identity)) return fail("process suspension was not reusable");
+    }
+    if (ResumeThread(process.hThread) != 1)
+        return fail("normal action teardown did not preserve the child baseline suspend count");
     FILETIME creation{}, exit{}, kernel{}, user{};
     if (!GetProcessTimes(process.hProcess, &creation, &exit, &kernel, &user)) return fail("fixture time unavailable");
     const auto born = filetime_ticks(creation);

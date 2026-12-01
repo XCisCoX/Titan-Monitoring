@@ -118,6 +118,14 @@ Observation Correlation::consume(const Event& event) {
     case Kind::sample:
     case Kind::dpc:
     case Kind::isr: {
+        if (!event.attributed_module.empty()) {
+            result.module = event.attributed_module;
+            result.module_size = event.attributed_module_size;
+            result.module_rva = event.attributed_module_rva;
+            result.module_stamp = event.attributed_module_stamp;
+            break;
+        }
+        if (!event.address) break;
         const auto find_module = [&](std::uint32_t pid) {
             auto owner = modules_.find(pid);
             if (owner == modules_.end()) return false;

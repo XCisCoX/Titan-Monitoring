@@ -11,6 +11,8 @@ Restart-Computer
 
 After restarting the VM, run `TITAN-Setup-x64-TestSigned.exe` and approve the certificate prompt if prompted. Setup checks the active test-signing policy and enrolls only the certificate whose SHA-256 fingerprint is embedded in the installer. It adds that certificate to the Local Machine Trusted Root and Trusted Publishers stores, then runs the Windows driver-package trust checks. It leaves boot settings alone.
 
+After Setup, launch **TITAN Kernel Observatory** from the Start menu. The dashboard runs with your normal Windows permissions and reads system and driver telemetry from the installed service.
+
 Silent test deployment requires `/S /TRUSTTESTCERT` to enroll a missing certificate. An existing certificate in both stores needs no enrollment. Uninstall leaves the certificate in place, so remove it separately when retiring the VM or restoring the machine's trust policy.
 
 ## External signed package edition

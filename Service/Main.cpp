@@ -1,6 +1,7 @@
 #include "Collector/Trace.hpp"
 #include "SDK/TitanInstrumentation.hpp"
 #include "Shared/DriverForward.hpp"
+#include "Service/LivePipe.hpp"
 #include <evntrace.h>
 #include <psapi.h>
 #include <sddl.h>
@@ -175,6 +176,8 @@ DWORD run_service() {
     options.recording = recording_path();
     if (options.recording.empty()) return ERROR_PATH_NOT_FOUND;
     options.circular = true;
+    options.mode = titan::TraceOptions::Mode::balanced;
+    options.interrupt_timing = true;
     options.logger_name = trace_name;
     options.logger_guid = trace_guid;
     const auto recovered = recover_session(options.recording);
@@ -188,6 +191,7 @@ DWORD run_service() {
     options.providers.push_back(titan::instrumentation::provider);
     options.providers.push_back(titan::driver_forward_provider);
     std::stop_source stop;
+    titan::LivePipe feed;
     std::atomic_uint64_t count{};
     status(SERVICE_RUNNING);
     std::jthread monitor([&](std::stop_token abort) {
@@ -213,8 +217,9 @@ DWORD run_service() {
         stop.request_stop();
     });
     titan::TraceStats stats;
-    auto error = titan::run_trace(options, [&](const titan::Event&) {
+    auto error = titan::run_trace(options, [&](const titan::Event& event) {
         count.fetch_add(1, std::memory_order_relaxed);
+        feed.publish(event, stats);
     }, stop.get_token(), stats);
     status(SERVICE_STOP_PENDING, ERROR_SUCCESS, 3000);
     SetEvent(stop_event);

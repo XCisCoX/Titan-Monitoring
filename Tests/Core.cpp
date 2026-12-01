@@ -1,4 +1,5 @@
 #include "Collector/ETW/Decode.hpp"
+#include "Collector/LiveFeed.hpp"
 #include "CorrelationEngine/Scheduling.hpp"
 #include "MetricsEngine/Statistics.hpp"
 #include "SDK/TitanInstrumentation.hpp"
@@ -14,6 +15,28 @@ int main() {
     CHECK(stats && stats->mean == 2.5 && stats->p50 == 2. && stats->p999 == 4.);
     CHECK(!titan::distribution({}));
     CHECK(TITAN_IOCTL_QUERY == 0x8005e000u);
+
+    titan::Event private_sample{};
+    private_sample.kind = titan::Kind::sample;
+    private_sample.address = 0xFFFFF80012345678ull;
+    private_sample.frames.push_back(private_sample.address);
+    private_sample.attributed_module = "test-driver.sys";
+    private_sample.attributed_module_size = 0x9000;
+    private_sample.attributed_module_rva = 0x4567;
+    private_sample.attributed_module_stamp = 123;
+    std::vector<unsigned char> live_bytes;
+    titan::live::encode(live_bytes, private_sample);
+    std::span<const unsigned char> frame(live_bytes);
+    titan::Event public_sample;
+    CHECK(titan::live::decode(frame, public_sample) && frame.empty());
+    CHECK(public_sample.kind == titan::Kind::sample && public_sample.address == 0 && public_sample.frames.empty() &&
+          public_sample.attributed_module == "test-driver.sys" &&
+          public_sample.attributed_module_size == 0x9000 && public_sample.attributed_module_rva == 0x4567 &&
+          public_sample.attributed_module_stamp == 123);
+    titan::Correlation live_attribution;
+    CHECK(live_attribution.consume(public_sample).module_rva == 0x4567);
+    auto truncated = std::span<const unsigned char>(live_bytes).first(live_bytes.size() - 1);
+    CHECK(!titan::live::decode(truncated, public_sample));
 
     EVENT_RECORD record{};
     record.EventHeader.ProviderId = titan::instrumentation::provider;

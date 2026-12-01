@@ -48,6 +48,7 @@ struct ProcessDiskPoint {
     std::int64_t raw{};
     std::uint32_t pid{};
     std::uint64_t bytes{};
+    bool write{};
 };
 
 struct DriverUsage {

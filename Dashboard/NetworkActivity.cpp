@@ -33,7 +33,7 @@ struct Flow {
 struct Application {
     std::uint32_t pid;
     std::int64_t generation;
-    std::string name;
+    std::string name, path;
     Traffic traffic;
     std::vector<Flow> flows;
 };
@@ -72,7 +72,7 @@ void shaded_rate(double bytes, double interval, const ImVec4& color) {
 
 class NetworkActivity::Impl {
 public:
-    void draw(std::shared_ptr<const Snapshot> snapshot) {
+    void draw(std::shared_ptr<const Snapshot> snapshot, const Inspect& inspect) {
         if (snapshot != last_) {
             refresh(snapshot.get());
             last_ = std::move(snapshot);
@@ -106,27 +106,42 @@ public:
 
         const float table_height = std::max(120.f, ImGui::GetContentRegionAvail().y * .63f);
         if (ImGui::BeginTable("network", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
-                            ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                            ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollY |
+                            ImGuiTableFlags_SizingStretchProp,
                             ImVec2(-1, table_height))) {
             ImGui::TableSetupColumn("Application", 0, 2.2f);
             ImGui::TableSetupColumn("PID", 0, .7f);
-            ImGui::TableSetupColumn("Protocol", 0, .7f);
-            ImGui::TableSetupColumn("Local endpoint", 0, 1.65f);
-            ImGui::TableSetupColumn("Remote endpoint", 0, 1.65f);
-            ImGui::TableSetupColumn("Receive", 0, 1.f);
-            ImGui::TableSetupColumn("Send", 0, 1.f);
+            ImGui::TableSetupColumn("Protocol", ImGuiTableColumnFlags_NoSort, .7f);
+            ImGui::TableSetupColumn("Local endpoint", ImGuiTableColumnFlags_NoSort, 1.65f);
+            ImGui::TableSetupColumn("Remote endpoint", ImGuiTableColumnFlags_NoSort, 1.65f);
+            ImGui::TableSetupColumn("Receive", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending, 1.f);
+            ImGui::TableSetupColumn("Send", ImGuiTableColumnFlags_PreferSortDescending, 1.f);
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
+            const auto* sort = ImGui::TableGetSortSpecs();
+            const auto column = sort && sort->SpecsCount ? sort->Specs[0].ColumnIndex : 5;
+            const bool asc = sort && sort->SpecsCount && sort->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+            std::vector<const Application*> rows;
+            rows.reserve(apps_.size());
+            for (const auto& app : apps_) rows.push_back(&app);
+            std::ranges::sort(rows, [&](const Application* a, const Application* b) {
+                if (column == 0 && a->name != b->name) return asc ? a->name < b->name : a->name > b->name;
+                if (column == 1 && a->pid != b->pid) return asc ? a->pid < b->pid : a->pid > b->pid;
+                const auto rate_for = [column](const Application* app) { return column == 5 ? app->traffic.rx : app->traffic.tx; };
+                if (column >= 5 && rate_for(a) != rate_for(b)) return asc ? rate_for(a) < rate_for(b) : rate_for(a) > rate_for(b);
+                return std::tie(a->pid, a->generation) < std::tie(b->pid, b->generation);
+            });
             const auto term = lowercase(search_.data());
             int displayed{};
-            for (std::size_t i = 0; i < apps_.size(); ++i) {
-                const auto& app = apps_[i];
+            for (const auto* row : rows) {
+                const auto& app = *row;
                 const auto matches_flow = [&](const Flow& flow) {
                     return lowercase(flow.source).contains(term) || lowercase(flow.destination).contains(term) ||
                         lowercase(flow.protocol).contains(term);
                 };
                 const auto pid = app.pid == unknown_id ? std::string("-") : std::to_string(app.pid);
-                const bool match_app = term.empty() || lowercase(app.name).contains(term) || pid == term;
+                const bool match_app = term.empty() || lowercase(app.name).contains(term) ||
+                    lowercase(app.path).contains(term) || pid == term;
                 if (!match_app && !std::ranges::any_of(app.flows, matches_flow)) continue;
                 if (displayed++ >= 256) break;
                 ImGui::PushID(static_cast<int>(app.pid));
@@ -135,6 +150,14 @@ public:
                 ImGui::TableNextColumn();
                 const bool expanded = ImGui::TreeNodeEx("application", ImGuiTreeNodeFlags_SpanAvailWidth,
                     "%s", app.name.c_str());
+                if (!app.path.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", app.path.c_str());
+                if (ImGui::BeginPopupContextItem("PacketCapture")) {
+                    if (ImGui::MenuItem("Inspect packets...", nullptr, false,
+                        !last_->finished && app.pid != unknown_id && app.generation > 0)) {
+                        inspect(app.pid, app.generation, app.name);
+                    }
+                    ImGui::EndPopup();
+                }
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(pid.c_str());
                 ImGui::TableNextColumn(); ImGui::TextDisabled("%zu", app.flows.size());
                 ImGui::TableSetColumnIndex(5); shaded_rate(app.traffic.rx, elapsed_, receive_color);
@@ -220,8 +243,10 @@ private:
         }
         for (auto& [app, group] : groups) {
             auto& [pid, generation, name] = app;
-            auto& result = apps_.emplace_back(Application{pid, generation, name.empty() ? "Application unavailable" : name,
-                                                         group.total, {}});
+            const auto separator = name.find_last_of("/\\");
+            auto& result = apps_.emplace_back(Application{pid, generation,
+                name.empty() ? "Application unavailable" : name.substr(separator == std::string::npos ? 0 : separator + 1),
+                separator == std::string::npos ? std::string{} : name, group.total, {}});
             for (auto& [endpoint, traffic] : group.flows) {
                 const auto& [protocol, source, destination] = endpoint;
                 result.flows.push_back({protocol,source,destination,traffic});
@@ -230,10 +255,6 @@ private:
                 return a.traffic.bytes() > b.traffic.bytes();
             });
         }
-        std::ranges::sort(apps_, [](const Application& a, const Application& b) {
-            if (a.traffic.bytes() != b.traffic.bytes()) return a.traffic.bytes() > b.traffic.bytes();
-            return a.pid < b.pid;
-        });
     }
 
     std::shared_ptr<const Snapshot> last_;
@@ -246,6 +267,8 @@ private:
 
 NetworkActivity::NetworkActivity() : impl_(std::make_unique<Impl>()) {}
 NetworkActivity::~NetworkActivity() = default;
-void NetworkActivity::draw(std::shared_ptr<const Snapshot> snapshot) { impl_->draw(std::move(snapshot)); }
+void NetworkActivity::draw(std::shared_ptr<const Snapshot> snapshot, const Inspect& inspect) {
+    impl_->draw(std::move(snapshot), inspect);
+}
 }
 

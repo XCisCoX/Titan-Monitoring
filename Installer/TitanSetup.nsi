@@ -35,9 +35,6 @@ Var Details
 Page custom DriverPage CheckDriverSource
 !endif
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\bin\TitanDashboard.exe"
-!define MUI_FINISHPAGE_RUN_PARAMETERS "--live"
-!define MUI_FINISHPAGE_RUN_TEXT "Open TITAN Dashboard and start live monitoring"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -206,19 +203,10 @@ trust_enroll:
       SetErrorLevel 1604
       Abort
     ${EndIf}
-    CreateShortcut "$SMPROGRAMS\TITAN Kernel Observatory.lnk" "$INSTDIR\bin\TitanDashboard.exe"
+    CreateShortcut "$SMPROGRAMS\TITAN Kernel Observatory.lnk" "$INSTDIR\bin\TitanDashboard.exe" "--live"
     ${If} $Result == "3010"
       SetRebootFlag true
       SetErrorLevel 3010
-    ${Else}
-      ${If} ${Silent}
-        ${GetParameters} $R0
-        ClearErrors
-        ${GetOptions} $R0 "/LIVEMONITOR" $R1
-        ${IfNot} ${Errors}
-          Exec '"$INSTDIR\bin\TitanDashboard.exe" --live'
-        ${EndIf}
-      ${EndIf}
     ${EndIf}
     Return
   ${EndIf}

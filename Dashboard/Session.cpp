@@ -1,4 +1,5 @@
 #include "Session.hpp"
+#include "Collector/LiveFeed.hpp"
 #include "StorageEngine/Archive.hpp"
 
 #include <algorithm>
@@ -66,7 +67,7 @@ public:
                     process_disk_trimmed_ = std::max(process_disk_trimmed_, process_disks_.front().seconds);
                     process_disks_.pop_front();
                 }
-                process_disks_.push_back({event.seconds, event.raw, pid, event.value});
+                process_disks_.push_back({event.seconds, event.raw, pid, event.value, event.kind == Kind::disk_write});
             }
         }
         auto index = static_cast<std::int64_t>(std::floor(event.seconds / width_));
@@ -206,7 +207,7 @@ private:
         } else if (event.kind == Kind::process_start && event.pid != unknown_id) {
             if (names_.size() == 65536 && !names_.contains(event.pid)) names_.clear();
             if (!event.rundown || !names_.contains(event.pid))
-                names_[event.pid] = {event.raw, event.name.substr(0, 256)};
+                names_[event.pid] = {event.raw, event.name.substr(0, 512)};
         } else if (event.kind == Kind::process_end) {
             const auto prior = names_.find(event.pid);
             if (prior != names_.end() && event.raw >= prior->second.first) names_.erase(prior);
@@ -322,7 +323,8 @@ void Session::run(const TraceOptions& options, const std::wstring& archive, std:
             }
         };
         DWORD status = ERROR_SUCCESS;
-        if (archive.empty()) status = run_trace(options, sink, stop, stats);
+        if (options.service_feed) status = live::consume(sink, stop, stats);
+        else if (archive.empty()) status = run_trace(options, sink, stop, stats);
         else stats = replay_archive(archive, sink, stop);
         auto result = accumulator.snapshot();
         result->trace = stats;
