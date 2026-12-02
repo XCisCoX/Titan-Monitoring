@@ -2,6 +2,7 @@
 #include "SDK/TitanInstrumentation.hpp"
 #include "Shared/DriverForward.hpp"
 #include "Service/LivePipe.hpp"
+#include "Service/PacketBroker.hpp"
 #include <evntrace.h>
 #include <psapi.h>
 #include <sddl.h>
@@ -192,6 +193,7 @@ DWORD run_service() {
     options.providers.push_back(titan::driver_forward_provider);
     std::stop_source stop;
     titan::LivePipe feed;
+    titan::PacketBroker packets;
     std::atomic_uint64_t count{};
     status(SERVICE_RUNNING);
     std::jthread monitor([&](std::stop_token abort) {

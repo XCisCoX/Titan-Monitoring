@@ -2,11 +2,13 @@
 
 static VOID TitanProcessNotify(PEPROCESS Process, HANDLE ProcessId, PPS_CREATE_NOTIFY_INFO Info)
 {
-    UNREFERENCED_PARAMETER(Process);
     if (!ExAcquireRundownProtection(&Titan.Rundown)) {
         return;
     }
 
+    if (Info == NULL) {
+        TitanPacketProcessExit(Process, ProcessId);
+    }
     UINT64 capture = TitanCaptureState();
     if ((capture & TITAN_MASK_PROCESS) != 0) {
         TITAN_DRIVER_EVENT event = {0};

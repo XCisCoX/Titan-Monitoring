@@ -339,6 +339,11 @@ public:
 
     void show_activity() { page_ = 1; }
     void inspect_process(std::uint32_t pid) { show_activity(); performance_.inspect(pid); }
+    void inspect_live_packets(std::uint32_t pid, int seconds) {
+        show_activity();
+        performance_.inspect(pid, true);
+        initial_packet_seconds_ = seconds;
+    }
     void show_network_activity() { page_ = 2; }
     void open_packet_file(std::filesystem::path file, std::uint32_t initial_frame = 0) {
         page_ = 2;
@@ -368,6 +373,7 @@ public:
     bool process_detail_ready() const { return performance_.detail_ready(); }
     bool packet_file_ready() const { return packets_.file_has_frames(); }
     bool packet_decryption_ready() const { return packets_.frame_has_authenticated_data(); }
+    bool live_packets_ready() const { return packets_.live_has_payloads(); }
     bool process_detail_transfers_ready() const { return performance_.detail_transfers_ready(); }
     bool driver_detail_ready() const {
         const auto snapshot = network_snapshot();
@@ -446,7 +452,7 @@ public:
             else if (page_ == 1) {
                 if (performance_.draw_activity()) page_ = 0;
                 if (auto target = performance_.take_packet_target()) {
-                    packets_.open(std::move(*target));
+                    packets_.open(std::move(*target), std::exchange(initial_packet_seconds_, 0));
                     packet_panel_ = true;
                 }
             } else if (page_ == 2) {
@@ -1216,6 +1222,7 @@ private:
     std::optional<std::string> selected_driver_, inspect_driver_;
     PacketInspector packets_;
     bool packet_panel_{};
+    int initial_packet_seconds_{};
     std::string packet_notice_;
     int page_{};
     bool dark_{}, theme_changed_{};
@@ -1234,6 +1241,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     bool check_disk{};
     bool check_drivers{}, check_transfers{}, check_detail{}, check_detail_transfers{}, check_driver_detail{}, check_packet_file{};
     bool check_packet_decryption{};
+    bool check_live_packets{};
+    unsigned live_packet_pid{}, live_packet_seconds{};
     unsigned check_watched{};
     int argument_count{};
     auto* arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
@@ -1287,7 +1296,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             check_packet_file = true;
         } else if (argument == L"--check-packet-decryption") {
             check_packet_decryption = true;
-        } else if ((argument == L"--watch-pid" || argument == L"--check-watched" || argument == L"--inspect-pid") &&
+        } else if (argument == L"--check-live-packets") {
+            check_live_packets = true;
+        } else if ((argument == L"--watch-pid" || argument == L"--check-watched" || argument == L"--inspect-pid" ||
+                    argument == L"--inspect-wfp-pid" || argument == L"--wfp-duration") &&
                    i + 1 < argument_count) {
             unsigned number{};
             const auto value = titan::utf8(arguments[++i]);
@@ -1295,6 +1307,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             if (result.ec == std::errc{} && result.ptr == value.data()+value.size() && number) {
                 if (argument == L"--watch-pid") application.watch(number);
                 else if (argument == L"--inspect-pid") application.inspect_process(number);
+                else if (argument == L"--inspect-wfp-pid") live_packet_pid = number;
+                else if (argument == L"--wfp-duration") live_packet_seconds = number >= 5 && number <= 120 ? number : 0;
                 else check_watched = number;
             }
         } else if (argument == L"--check-performance") {
@@ -1309,6 +1323,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
     }
     LocalFree(arguments);
+    if (live_packet_pid) application.inspect_live_packets(live_packet_pid, static_cast<int>(live_packet_seconds));
     if (!explicit_input && !smoke.count()) application.start_live();
     if (check_standard_user) {
         HANDLE token{};
@@ -1337,5 +1352,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (result == 0 && smoke.count() && check_driver_detail && !application.driver_detail_ready()) return 7;
     if (result == 0 && smoke.count() && check_packet_file && !application.packet_file_ready()) return 9;
     if (result == 0 && smoke.count() && check_packet_decryption && !application.packet_decryption_ready()) return 10;
+    if (result == 0 && smoke.count() && check_live_packets && !application.live_packets_ready()) return 11;
     return result;
 }

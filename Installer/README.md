@@ -13,6 +13,8 @@ After restarting the VM, run `TITAN-Setup-x64-TestSigned.exe` and approve the ce
 
 After Setup, launch **TITAN Kernel Observatory** from the Start menu. The dashboard runs with your normal Windows permissions and reads system and driver telemetry from the installed service.
 
+The `TITAN-Setup-x64-TestSigned-WFP.exe` variant embeds the WFP-capable driver and matching service. Deploy it in a dedicated test-signed Windows VM. Use the existing TITAN uninstaller first if the VM already has TITAN installed. Open **Live packets** for a process and start a new TCP or UDP connection after choosing **Start WFP capture**. The build's `TitanWfpLiveSmoke.exe` runs a controlled local TCP/UDP workload and verifies that the installed WFP path delivered its bytes.
+
 Silent test deployment requires `/S /TRUSTTESTCERT` to enroll a missing certificate. An existing certificate in both stores needs no enrollment. Uninstall leaves the certificate in place, so remove it separately when retiring the VM or restoring the machine's trust policy.
 
 ## External signed package edition

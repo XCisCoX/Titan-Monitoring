@@ -3,7 +3,7 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider = %Titan%
-DriverVer = 12/01/2026,0.1.0.0
+DriverVer = 12/01/2026,0.2.0.0
 CatalogFile = TitanMonitor.cat
 PnpLockdown = 1
 
@@ -37,4 +37,4 @@ ServiceBinary = %13%\TitanMonitor.sys
 Titan = "TITAN Kernel Observatory"
 MediaName = "TITAN driver package"
 DisplayName = "TITAN Observability Driver"
-Description = "Optional lifecycle telemetry for the TITAN collector"
+Description = "Lifecycle and optional WFP telemetry for the TITAN collector"

@@ -73,5 +73,11 @@ ULONG TitanReadBatch(ULONG Epoch, TITAN_DRIVER_EVENT *Events, ULONG Maximum);
 ULONG TitanQueued(VOID);
 VOID TitanRegisterSources(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath);
 VOID TitanRemoveSources(VOID);
+NTSTATUS TitanPacketInitialize(PDRIVER_OBJECT Driver);
+VOID TitanPacketDetach(VOID);
+VOID TitanPacketDeleteDevice(VOID);
+BOOLEAN TitanIsPacketDevice(PDEVICE_OBJECT Device);
+NTSTATUS TitanPacketDispatch(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
+VOID TitanPacketProcessExit(PEPROCESS Process, HANDLE ProcessId);
 
 #endif

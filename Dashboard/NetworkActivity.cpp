@@ -152,7 +152,7 @@ public:
                     "%s", app.name.c_str());
                 if (!app.path.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", app.path.c_str());
                 if (ImGui::BeginPopupContextItem("PacketCapture")) {
-                    if (ImGui::MenuItem("Inspect packets...", nullptr, false,
+                    if (ImGui::MenuItem("Live packets...", nullptr, false,
                         !last_->finished && app.pid != unknown_id && app.generation > 0)) {
                         inspect(app.pid, app.generation, app.name);
                     }

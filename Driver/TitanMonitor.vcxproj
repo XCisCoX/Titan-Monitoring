@@ -39,16 +39,18 @@
       <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\Core;$(MSBuildProjectDirectory)\..\Shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>Wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Wdmsec.lib;Fwpkclnt.lib;Ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Callbacks\Callbacks.c" />
     <ClCompile Include="Core\TitanMonitor.c" />
+    <ClCompile Include="Core\TitanPacket.c" />
     <ClCompile Include="EventBuffers\Buffers.c" />
     <ClInclude Include="Core\TitanInternal.h" />
     <ClInclude Include="..\Shared\TitanDriver.h" />
+    <ClInclude Include="..\Shared\TitanPacket.h" />
     <Inf Include="TitanMonitor.inf" />
     <FilesToPackage Include="$(TargetPath)" />
   </ItemGroup>

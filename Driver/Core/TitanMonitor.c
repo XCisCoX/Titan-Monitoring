@@ -172,7 +172,6 @@ NTSTATUS TitanUnsupported(PDEVICE_OBJECT Device, PIRP Irp)
 _Use_decl_annotations_
 NTSTATUS TitanDispatch(PDEVICE_OBJECT Device, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(Device);
     if (!ExAcquireRundownProtection(&Titan.Rundown)) {
         return TitanFinish(Irp, STATUS_DELETE_PENDING, 0);
     }
@@ -180,6 +179,11 @@ NTSTATUS TitanDispatch(PDEVICE_OBJECT Device, PIRP Irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG_PTR written = 0;
     NTSTATUS status;
+    if (TitanIsPacketDevice(Device)) {
+        status = TitanPacketDispatch(Irp, stack, &written);
+        ExReleaseRundownProtection(&Titan.Rundown);
+        return TitanFinish(Irp, status, written);
+    }
     switch (stack->MajorFunction) {
     case IRP_MJ_CREATE:
         status = TitanOpen(stack->FileObject);
@@ -217,8 +221,10 @@ VOID TitanUnload(PDRIVER_OBJECT Driver)
     UNREFERENCED_PARAMETER(Driver);
     InterlockedExchange(&Titan.Closing, 1);
     IoDeleteSymbolicLink((PUNICODE_STRING)&TitanLinkName);
+    TitanPacketDetach();
     TitanRemoveSources();
     ExWaitForRundownProtectionRelease(&Titan.Rundown);
+    TitanPacketDeleteDevice();
     IoDeleteDevice(Titan.Device);
     TitanFreeBuffers();
 }
@@ -261,6 +267,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     }
 
     TitanRegisterSources(Driver, RegistryPath);
+    (VOID)TitanPacketInitialize(Driver);
     Titan.Device->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }

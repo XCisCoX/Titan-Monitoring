@@ -339,7 +339,10 @@ public:
         if (!icons_) icons_ = std::make_unique<ProcessIcons>(device);
     }
 
-    void inspect(std::uint32_t pid) { inspect_pid_ = pid; }
+    void inspect(std::uint32_t pid, bool live_packets) {
+        inspect_pid_ = pid;
+        inspect_packets_ = live_packets;
+    }
 
     bool detail_ready() const {
         const auto snapshot = snapshot_.load();
@@ -595,6 +598,8 @@ public:
             const auto app = std::ranges::find(snapshot->apps, *inspect_pid_, &App::pid);
             if (app != snapshot->apps.end()) {
                 open_details(*app);
+                if (inspect_packets_ && app->creation) packet_target_ = PacketTarget{app->identity(), app->name};
+                inspect_packets_ = false;
                 inspect_pid_.reset();
             }
         }
@@ -807,7 +812,7 @@ private:
 
     void process_menu(const PerformanceSnapshot& snapshot, const App* context) {
         if (context && ImGui::MenuItem("Process details")) open_details(*context);
-        if (context && ImGui::MenuItem("Inspect packets...", nullptr, false, context->creation != 0))
+        if (context && ImGui::MenuItem("Live packets...", nullptr, false, context->creation != 0))
             packet_target_ = PacketTarget{context->identity(), context->name};
         std::vector<App> targets;
         for (const auto& app : snapshot.apps)
@@ -994,7 +999,7 @@ private:
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!app.creation);
-        if (ImGui::Button("Inspect packets...")) packet_target_ = PacketTarget{app.identity(), app.name};
+        if (ImGui::Button("Live packets...")) packet_target_ = PacketTarget{app.identity(), app.name};
         ImGui::EndDisabled();
         ImGui::Spacing();
         if (icons_) { icons_->draw(app.path); ImGui::SameLine(); }
@@ -1395,6 +1400,7 @@ private:
     std::optional<ActionRequest> pending_;
     bool select_all_{}, context_requested_{}, confirm_requested_{}, thread_menu_requested_{};
     std::optional<std::uint32_t> focused_pid_, previous_focus_, inspect_pid_;
+    bool inspect_packets_{};
     std::string notice_;
     bool show_total_{true};
     int selected_{};
@@ -1411,7 +1417,7 @@ private:
 Performance::Performance() : impl_(std::make_unique<Impl>()) {}
 Performance::~Performance() = default;
 void Performance::set_device(ID3D11Device* device) { impl_->set_device(device); }
-void Performance::inspect(std::uint32_t pid) { impl_->inspect(pid); }
+void Performance::inspect(std::uint32_t pid, bool live_packets) { impl_->inspect(pid, live_packets); }
 bool Performance::detail_ready() const { return impl_->detail_ready(); }
 bool Performance::detail_transfers_ready() const { return impl_->detail_transfers_ready(); }
 void Performance::draw_overview(std::span<const DiskRate> disk_rates, bool disk_loss, bool disk_capture) {

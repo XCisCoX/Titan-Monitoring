@@ -3,23 +3,19 @@
 
 #include "Dashboard/PacketInspector.hpp"
 #include "Dashboard/Native.hpp"
-#include "Dashboard/PacketCapture.hpp"
 #include "Dashboard/PacketDecode.hpp"
 #include "Dashboard/PacketFile.hpp"
-#include "Dashboard/PacketFlows.hpp"
+#include "Dashboard/WfpCapture.hpp"
 #include "Shared/Utf.hpp"
 
 #include <imgui.h>
-#include <shlobj.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <deque>
-#include <fstream>
 #include <optional>
 #include <span>
 #include <thread>
@@ -31,9 +27,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t row_limit = 4096;
 constexpr std::size_t preview_limit = 512;
-constexpr std::uint64_t capture_limit = 64 * 1024 * 1024;
-constexpr std::uint32_t snap_length = 262144;
-constexpr std::string_view deny_packets = "len = 0";
 
 using Bytes = std::span<const std::uint8_t>;
 
@@ -44,6 +37,13 @@ std::uint16_t be16(Bytes bytes, std::size_t index) {
 std::string address(Bytes bytes, int family) {
     char text[INET6_ADDRSTRLEN]{};
     return InetNtopA(family, const_cast<std::uint8_t*>(bytes.data()), text, sizeof(text)) ? text : "";
+}
+
+std::string endpoint(Bytes bytes, bool ipv6, std::uint16_t port) {
+    auto ip = address(bytes, ipv6 ? AF_INET6 : AF_INET);
+    if (ip.empty()) return "Unavailable";
+    if (ipv6) ip = "[" + ip + "]";
+    return ip + ":" + std::to_string(port);
 }
 
 struct Endpoints {
@@ -122,76 +122,80 @@ std::string preview(Bytes data) {
     return text;
 }
 
-std::filesystem::path temporary_capture() {
-    PWSTR local{};
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return {};
-    const std::filesystem::path directory = std::filesystem::path(local) / L"TITAN" / L"PacketCaptures";
-    CoTaskMemFree(local);
-    std::filesystem::create_directories(directory);
-    GUID id{};
-    wchar_t text[40]{};
-    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, text, std::size(text))) return {};
-    return directory / (std::wstring(text) + L".pcap");
-}
-
-class PcapWriter {
-public:
-    explicit PcapWriter(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::trunc) {}
-    bool good() const { return file_.good(); }
-    bool finish() { file_.close(); return file_.good(); }
-    bool append(const Packet& packet) {
-        if (packet.unix_microseconds < 0 || packet.bytes.empty() ||
-            packet.bytes.size() > snap_length || packet.bytes.size() > packet.wire_length ||
-            packet.unix_microseconds / 1'000'000 > UINT32_MAX || packet.link_type < 0) return false;
-        if (!header_) {
-            const auto link_type = packet.link_type == 12 ? 101 : packet.link_type;
-            write(std::array<std::uint32_t, 6>{0xa1b2c3d4, 0x00040002, 0, 0, snap_length,
-                                             static_cast<std::uint32_t>(link_type)});
-            header_ = true;
-        }
-        write(std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(packet.unix_microseconds / 1'000'000),
-                                         static_cast<std::uint32_t>(packet.unix_microseconds % 1'000'000),
-                                         static_cast<std::uint32_t>(packet.bytes.size()), packet.wire_length});
-        file_.write(reinterpret_cast<const char*>(packet.bytes.data()), static_cast<std::streamsize>(packet.bytes.size()));
-        return file_.good();
-    }
-private:
-    template<std::size_t size>
-    void write(const std::array<std::uint32_t, size>& header) {
-        file_.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
-    }
-    std::ofstream file_;
-    bool header_{};
-};
-
 struct PacketRow {
     std::uint32_t frame{}, length{}, included{};
     double seconds{};
     Endpoints endpoints;
     std::vector<std::uint8_t> bytes;
+    bool inbound{}, transport_header{};
 };
 
+std::optional<Bytes> payload(const PacketRow& row) {
+    const Bytes data(row.bytes);
+    if (!row.transport_header) return data;
+    if (row.endpoints.protocol == "UDP") {
+        return data.size() >= 8 ? std::optional(data.subspan(8)) : std::nullopt;
+    }
+    if (data.size() < 20) return std::nullopt;
+    const auto size = static_cast<std::size_t>((data[12] >> 4) * 4);
+    return size >= 20 && size <= data.size() ? std::optional(data.subspan(size)) : std::nullopt;
+}
+
+bool printable(std::uint8_t value) {
+    return (value >= 32 && value < 127) || value == '\r' || value == '\n' || value == '\t';
+}
+
+std::string payload_text(Bytes bytes, bool single_line) {
+    std::string text;
+    text.reserve(bytes.size());
+    for (const auto value : bytes) {
+        if (value == '\r') continue;
+        if (value == '\n' || value == '\t') text += single_line ? ' ' : static_cast<char>(value);
+        else text += printable(value) ? static_cast<char>(value) : '.';
+    }
+    return text;
+}
+
+bool could_be_tls(Bytes bytes) {
+    if (bytes.size() < 5 || bytes[0] < 20 || bytes[0] > 23 || bytes[1] != 3 || bytes[2] > 4) return false;
+    const auto size = be16(bytes, 3);
+    return size && size <= 18432;
+}
+
+std::string payload_label(const PacketRow& row) {
+    const auto bytes = payload(row);
+    if (!bytes) return "Header incomplete";
+    if (bytes->empty()) return row.included ? "Transport control" : "No captured bytes";
+    if (row.endpoints.protocol == "TCP" && could_be_tls(*bytes)) {
+        return (*bytes)[0] == 23 ? "Possible TLS application data" : "Possible TLS control record";
+    }
+    const auto prefix = bytes->first(std::min<std::size_t>(bytes->size(), 96));
+    if (std::ranges::count_if(prefix, printable) * 4 < static_cast<std::ptrdiff_t>(prefix.size()) * 3)
+        return "Binary data";
+    auto label = payload_text(prefix, true);
+    if (prefix.size() < bytes->size()) label += "...";
+    return label;
+}
+
 struct PacketView {
-    std::deque<PacketRow> rows;
+    std::deque<std::shared_ptr<const PacketRow>> rows;
     std::uint32_t frames{};
-    std::uint64_t bytes{};
-    std::size_t flows{};
-    PacketCaptureStats stats;
+    std::uint64_t bytes{}, truncated{}, copy_failed{};
+    WfpReadStatus wfp;
     std::string message;
 };
 
-struct Adapters {
-    std::vector<PacketAdapter> items;
-    std::string error;
-};
+void retain(PacketView& view, PacketRow row) {
+    if (view.rows.size() == row_limit) view.rows.pop_front();
+    view.rows.push_back(std::make_shared<const PacketRow>(std::move(row)));
+}
 
 void append_preview(PacketView& view, double seconds, std::uint32_t length, int link, Bytes bytes) {
     ++view.frames;
-    view.bytes += bytes.size() + 16;
-    if (view.rows.size() == row_limit) view.rows.pop_front();
+    view.bytes += bytes.size();
     const auto count = std::min(bytes.size(), preview_limit);
-    view.rows.push_back({view.frames, length, static_cast<std::uint32_t>(bytes.size()), seconds,
-                         describe(bytes, link), {bytes.begin(), bytes.begin() + count}});
+    retain(view, {view.frames, length, static_cast<std::uint32_t>(bytes.size()), seconds, describe(bytes, link),
+                  {bytes.begin(), bytes.begin() + count}});
 }
 
 }
@@ -200,21 +204,12 @@ class PacketInspector::Impl {
 public:
     ~Impl() { reset(); }
 
-    void open(PacketTarget target) {
+    void open(PacketTarget target, int initial_seconds) {
         reset();
         target_ = std::move(target);
-        try {
-            enumerator_ = std::jthread([this] {
-                auto result = std::make_shared<Adapters>();
-                try {
-                    result->error = enumerate_packet_adapters(result->items);
-                } catch (const std::exception& e) {
-                    result->error = e.what();
-                }
-                adapters_.store(std::move(result));
-            });
-        } catch (const std::exception& e) {
-            notice_ = e.what();
+        if (initial_seconds >= 5 && initial_seconds <= 120) {
+            duration_ = initial_seconds;
+            start_capture();
         }
     }
 
@@ -242,6 +237,19 @@ public:
         return result && result->authenticated_records && result->application_bytes;
     }
 
+    bool live_has_payloads() const {
+        const auto data = capture_view_.load();
+        if (!target_ || !data || !selected_frame_ || selected_payload_.empty()) return false;
+        const auto seen = [&](std::string_view protocol) {
+            return std::ranges::any_of(data->rows, [&](const auto& row) {
+                const auto bytes = payload(*row);
+                return row->endpoints.protocol == protocol && bytes && !bytes->empty() &&
+                    std::ranges::all_of(*bytes, printable);
+            });
+        };
+        return seen("TCP") && seen("UDP");
+    }
+
     void close() { reset(); }
 
     bool draw(HWND owner) {
@@ -253,15 +261,30 @@ public:
         ImGui::SeparatorText("Packet inspection");
         if (target_) {
             ImGui::Text("%s   |   PID %lu", target_->label.c_str(), static_cast<unsigned long>(target_->identity.pid));
-            draw_capture_controls(owner);
+            draw_capture_controls();
         } else if (!file_.empty()) {
             ImGui::TextWrapped("%s", utf8(file_.wstring()).c_str());
         }
         if (!notice_.empty()) ImGui::TextWrapped("%s", notice_.c_str());
         const auto data = capture_view_.load();
         if (data && !data->message.empty()) ImGui::TextWrapped("%s", data->message.c_str());
-        if (data) draw_packets(*data);
-        draw_decoder(owner, data.get());
+        if (data) {
+            if (target_) {
+                ImGui::Checkbox("Follow newest payload", &follow_);
+                ImGui::SameLine();
+                ImGui::Checkbox("Show transport control", &show_control_);
+                if (follow_) {
+                    const auto latest = std::find_if(data->rows.rbegin(), data->rows.rend(), [](const auto& entry) {
+                        const auto bytes = payload(*entry);
+                        return bytes && !bytes->empty();
+                    });
+                    if (latest != data->rows.rend() && selected_frame_ != *latest) select_frame(*latest);
+                }
+            }
+            draw_packets(*data);
+        }
+        if (target_) draw_live_preview();
+        else draw_decoder(owner);
         return true;
     }
 
@@ -289,46 +312,39 @@ private:
     void reset() {
         decoder_ = {};
         capture_ = {};
-        enumerator_ = {};
-        if (!temporary_.empty()) {
-            std::error_code error;
-            std::filesystem::remove(temporary_, error);
-        }
-        temporary_.clear();
         file_.clear();
         key_log_.clear();
         target_.reset();
-        adapters_.store({});
         capture_view_.store({});
         decoded_.store({});
-        include_bytes_ = false;
         frame_ = 1;
-        adapter_ = 0;
         notice_.clear();
         selected_frame_.reset();
+        selected_preview_.clear();
+        selected_payload_.clear();
+        follow_ = true;
+        show_control_ = true;
     }
 
-    void start_capture(const PacketAdapter& adapter) {
+    void start_capture() {
         decoder_ = {};
         capture_ = {};
         decoded_.store({});
         capture_view_.store({});
         selected_frame_.reset();
-        frame_ = 1;
+        selected_preview_.clear();
+        selected_payload_.clear();
+        frame_ = 0;
+        follow_ = true;
+        capture_started_ = Clock::now();
+        notice_.clear();
         try {
-            if (!temporary_.empty()) std::filesystem::remove(temporary_);
-            temporary_ = temporary_capture();
-            if (temporary_.empty()) { notice_ = "Could not create a private capture path."; return; }
-            notice_.clear();
-            file_ = temporary_;
-            const auto pid = target_->identity;
-            const auto name = adapter.name;
-            const auto path = temporary_;
+            const auto target = target_->identity;
             const auto duration = std::chrono::seconds(duration_);
             capturing_.store(true);
-            capture_ = std::jthread([this, pid, name, path, duration](std::stop_token stop) {
+            capture_ = std::jthread([this, target, duration](std::stop_token stop) {
                 try {
-                    collect(pid, name, path, duration, stop);
+                    collect(target, duration, stop);
                 } catch (const std::exception& e) {
                     auto failure = std::make_shared<PacketView>();
                     failure->message = std::string("Capture failed. ") + e.what();
@@ -342,184 +358,201 @@ private:
         }
     }
 
-    void collect(ProcessIdentity target, std::string adapter, const std::filesystem::path& path,
-                 std::chrono::seconds duration, std::stop_token cancel) {
+    void collect(ProcessIdentity target, std::chrono::seconds duration, std::stop_token cancel) {
         PacketView view;
         const auto publish = [&] { capture_view_.store(std::make_shared<PacketView>(view)); };
-        auto flows = packet_flow_filter(target);
-        if (flows.status != PacketFlowStatus::ready && flows.status != PacketFlowStatus::no_flows) {
-            view.message = "Packet capture denied or unavailable. " + utf8(windows_error(flows.error));
-            publish();
-            return;
-        }
-        view.flows = flows.tcp_flows;
-        auto current_filter = flows.bpf.empty() ? std::string(deny_packets) : flows.bpf;
-        view.message = flows.bpf.empty() ? "Waiting for a TCP flow owned by this process." : "Capturing matching TCP packets.";
-        PcapWriter file(path);
-        if (!file.good()) { view.message = "Could not write the packet capture."; publish(); return; }
-        std::stop_source done;
-        const std::stop_callback stop_capture(cancel, [&] { done.request_stop(); });
-        const auto start = Clock::now();
-        auto next_check = start;
-        auto next_update = start;
-        std::int64_t first{};
-        bool write_failed{};
-        const auto write_packet = [&](const Packet& packet) {
-            if (done.stop_requested()) return;
-            if (view.bytes + packet.bytes.size() + 16 > capture_limit) {
-                view.message = "Capture stopped at the 64 MiB limit.";
-                done.request_stop();
-                return;
-            }
-            if (!file.append(packet)) {
-                view.message = "Could not write a packet to the capture file.";
-                write_failed = true;
-                done.request_stop();
-                return;
-            }
-            if (!view.frames) first = packet.unix_microseconds;
-            append_preview(view, static_cast<double>(packet.unix_microseconds - first) / 1'000'000.,
-                           packet.wire_length, packet.link_type, packet.bytes);
-        };
-        const auto update = [&]() -> std::optional<std::string> {
+        view.message = "Connecting to the TITAN WFP capture service...";
+        publish();
+        auto next_update = Clock::now();
+        const auto update = [&] {
             const auto now = Clock::now();
-            if (now >= start + duration) {
-                view.message = "Capture duration reached.";
-                done.request_stop();
-                return std::string{};
-            }
-            if (now < next_check) return {};
-            next_check = now + std::chrono::milliseconds(200);
-            flows = packet_flow_filter(target);
-            if (flows.status != PacketFlowStatus::ready && flows.status != PacketFlowStatus::no_flows) {
-                view.message = "Capture stopped because the process or its ownership could no longer be verified. " +
-                               utf8(windows_error(flows.error));
-                done.request_stop();
-                return std::string{};
-            }
-            view.flows = flows.tcp_flows;
-            auto filter = flows.bpf.empty() ? std::string(deny_packets) : std::move(flows.bpf);
             if (now >= next_update) {
-                next_update = now + std::chrono::milliseconds(400);
-                view.message = view.flows ? "Capturing matching TCP packets." : "Waiting for a TCP flow owned by this process.";
+                next_update = now + std::chrono::milliseconds(100);
+                view.message = view.frames ? "Receiving WFP packet observations." :
+                    "Waiting for a new TCP or UDP connection. Start a new connection in the selected process now.";
                 publish();
             }
-            if (filter == current_filter) return {};
-            current_filter = filter;
-            return filter;
         };
-        publish();
-        auto error = capture_packets({std::move(adapter), current_filter, snap_length, true},
-                                     write_packet, done.get_token(), view.stats, update);
-        const auto closed = file.finish();
-        if (!error.empty()) view.message = std::move(error);
-        else if (!closed || write_failed) view.message = "Writing the packet capture failed. The file may be incomplete.";
-        else if (cancel.stop_requested()) view.message = "Capture stopped.";
-        if (!view.frames) view.message += " No matching packets were saved.";
+        const auto receive = [&](const WfpPacket& packet) {
+            const auto origin = view.wfp.qpc_origin;
+            const auto ticks = packet.qpc >= origin ? static_cast<double>(packet.qpc - origin) :
+                                                     -static_cast<double>(origin - packet.qpc);
+            const auto seconds = ticks / static_cast<double>(view.wfp.qpc_frequency);
+            const auto ipv6 = packet.ip_version == 6;
+            Endpoints endpoints{packet.protocol == IPPROTO_TCP ? "TCP" : "UDP",
+                                endpoint(packet.local, ipv6, packet.local_port),
+                                endpoint(packet.remote, ipv6, packet.remote_port)};
+            ++view.frames;
+            view.bytes += packet.bytes.size();
+            if (packet.copy_failed) ++view.copy_failed;
+            else if (packet.bytes.size() < packet.indicated_bytes) ++view.truncated;
+            retain(view, {view.frames, packet.indicated_bytes, static_cast<std::uint32_t>(packet.bytes.size()), seconds,
+                          std::move(endpoints), {packet.bytes.begin(), packet.bytes.end()}, packet.inbound,
+                          packet.transport_header});
+            update();
+        };
+        const auto error = capture_wfp(target, duration, receive, [&](const WfpReadStatus& status) {
+            view.wfp = status;
+            update();
+        }, cancel);
+        if (error == ERROR_SUCCESS || error == ERROR_CANCELLED) view.message = "Capture ended.";
+        else if (error == ERROR_FILE_NOT_FOUND || error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED)
+            view.message = "WFP capture requires the TITAN service and a WFP-capable TitanMonitor driver.";
+        else if (error == ERROR_ACCESS_DENIED)
+            view.message = "Access denied. Start capture for a process in your own console session.";
+        else if (error == ERROR_PIPE_BUSY)
+            view.message = "Another packet capture is active.";
+        else if (error == ERROR_PROCESS_ABORTED || error == ERROR_NOT_FOUND)
+            view.message = "Capture ended because the selected process exited or changed.";
+        else view.message = "WFP capture stopped. " + utf8(windows_error(error));
         publish();
     }
 
-    void draw_capture_controls(HWND owner) {
-        const auto adapters = adapters_.load();
-        if (!adapters) {
-            if (notice_.empty()) ImGui::TextDisabled("Checking capture interfaces...");
-            return;
-        }
-        if (!adapters->error.empty()) {
-            ImGui::TextWrapped("%s", adapters->error.c_str());
-            return;
-        }
-        if (adapters->items.empty()) { ImGui::TextDisabled("No capture interfaces are available."); return; }
+    void draw_capture_controls() {
+        ImGui::TextDisabled("Start capture, then open a new connection in this process.");
         const bool running = capturing_.load();
         ImGui::BeginDisabled(running);
-        ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x, 440.f));
-        const auto& active = adapters->items[adapter_];
-        if (ImGui::BeginCombo("Interface", active.description.empty() ? active.name.c_str() : active.description.c_str())) {
-            for (std::size_t index = 0; index < adapters->items.size(); ++index) {
-                ImGui::PushID(static_cast<int>(index));
-                const auto& option = adapters->items[index];
-                if (ImGui::Selectable(option.description.empty() ? option.name.c_str() : option.description.c_str(), index == adapter_))
-                    adapter_ = index;
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
         ImGui::SetNextItemWidth(130);
         ImGui::SliderInt("Seconds", &duration_, 5, 120);
-        ImGui::Checkbox("Capture full packet bytes", &include_bytes_);
-        ImGui::TextDisabled("Observed TCP flows on this interface. Short-lived connections can be missed.");
-        ImGui::BeginDisabled(!include_bytes_);
-        if (ImGui::Button("Start capture")) start_capture(adapters->items[adapter_]);
-        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Start WFP capture")) start_capture();
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!running);
         if (ImGui::Button("Stop")) capture_.request_stop();
         ImGui::EndDisabled();
         ImGui::SameLine();
-        const auto data = capture_view_.load();
-        ImGui::BeginDisabled(running || !data || !data->frames);
-        if (ImGui::Button("Save PCAP...")) {
-            if (const auto path = choose_file(owner, FileDialog::save_packet)) {
-                std::error_code error;
-                const auto saved = std::filesystem::copy_file(temporary_, *path,
-                    std::filesystem::copy_options::overwrite_existing, error);
-                notice_ = saved ? "Packet capture saved." : "Could not save the selected capture file.";
-            }
-        }
-        ImGui::EndDisabled();
+        if (running) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - capture_started_).count();
+            ImGui::Text("Live  |  %lld s left", static_cast<long long>(std::max<std::int64_t>(0, duration_ - elapsed)));
+        } else ImGui::TextDisabled("Observed bytes stay in this inspection session.");
+    }
+
+    void select_frame(const std::shared_ptr<const PacketRow>& row) {
+        frame_ = row->frame;
+        selected_frame_ = row;
+        selected_preview_ = preview(row->bytes);
+        const auto bytes = payload(*row);
+        selected_payload_ = bytes ? payload_text(*bytes, false) : std::string{};
     }
 
     void draw_packets(const PacketView& view) {
-        ImGui::Text("%u packets   |   %.1f KiB", view.frames, static_cast<double>(view.bytes) / 1024.);
-        if (target_) {
+        const auto live = target_.has_value();
+        ImGui::Text("%u %s   |   %.1f KiB captured", view.frames, live ? "observations" : "packets",
+                    static_cast<double>(view.bytes) / 1024.);
+        if (live && view.wfp.qpc_frequency) {
             ImGui::SameLine();
-            ImGui::TextDisabled("%zu verified TCP flows", view.flows);
-        }
-        if (target_ && !capturing_.load()) {
-            if (view.stats.dropped) ImGui::TextDisabled("%u capture drops", *view.stats.dropped);
-            if (view.stats.interface_dropped) ImGui::TextDisabled("%u interface drops", *view.stats.interface_dropped);
-            if (view.stats.truncated) ImGui::TextDisabled("%llu truncated packets",
-                static_cast<unsigned long long>(view.stats.truncated));
-            if (!view.stats.warning.empty()) ImGui::TextWrapped("%s", view.stats.warning.c_str());
+            ImGui::TextDisabled("%llu dropped   |   %llu truncated   |   %llu byte-copy failures",
+                static_cast<unsigned long long>(view.wfp.dropped), static_cast<unsigned long long>(view.truncated),
+                static_cast<unsigned long long>(view.copy_failed));
         }
         if (view.frames > view.rows.size())
             ImGui::TextDisabled("Showing the last %zu packets read.", view.rows.size());
         const auto height = std::clamp(ImGui::GetContentRegionAvail().y * .45f, 115.f, 260.f);
-        if (ImGui::BeginTable("CapturedPackets", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+        if (ImGui::BeginTable(live ? "WfpPacketsReadable" : "CapturedPackets", live ? 9 : 7,
+                             ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp, ImVec2(-1, height))) {
-            for (const auto* name : {"Frame", "Time (s)", "Protocol", "Source", "Destination", "Wire size", "Saved"})
-                ImGui::TableSetupColumn(name);
+            ImGui::TableSetupColumn(live ? "Observation" : "Frame");
+            ImGui::TableSetupColumn("Time (s)");
+            ImGui::TableSetupColumn("Protocol");
+            if (live) ImGui::TableSetupColumn("Direction");
+            ImGui::TableSetupColumn(live ? "Local" : "Source");
+            ImGui::TableSetupColumn(live ? "Remote" : "Destination");
+            ImGui::TableSetupColumn(live ? "Indicated bytes" : "Wire size");
+            ImGui::TableSetupColumn(live ? "Captured bytes" : "Saved");
+            if (live) ImGui::TableSetupColumn("Payload preview", ImGuiTableColumnFlags_WidthStretch, 2.4f);
             ImGui::TableSetupScrollFreeze(0, 1);
+            if (live && follow_) ImGui::SetScrollY(0.f);
             ImGui::TableHeadersRow();
+            std::vector<std::size_t> filtered;
+            if (live && !show_control_) {
+                for (std::size_t i = 0; i < view.rows.size(); ++i) {
+                    const auto bytes = payload(*view.rows[view.rows.size() - i - 1]);
+                    if (!bytes || !bytes->empty()) filtered.push_back(i);
+                }
+            }
+            const bool filter_controls = live && !show_control_;
+            const auto visible = filter_controls ? filtered.size() : view.rows.size();
             ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(view.rows.size()));
+            clipper.Begin(static_cast<int>(visible));
             while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                const auto& row = view.rows[i];
+                const auto index = filter_controls ? filtered[i] : static_cast<std::size_t>(i);
+                const auto& entry = view.rows[live ? view.rows.size() - index - 1 : index];
+                const auto& row = *entry;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 if (ImGui::Selectable(std::to_string(row.frame).c_str(), frame_ == row.frame,
                                       ImGuiSelectableFlags_SpanAllColumns)) {
-                    frame_ = row.frame;
-                    selected_frame_ = row;
+                    if (live) follow_ = false;
+                    select_frame(entry);
                 }
                 ImGui::TableNextColumn();
                 if (std::isfinite(row.seconds)) ImGui::Text("%.6f", row.seconds);
                 else ImGui::TextDisabled("Unavailable");
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(row.endpoints.protocol.c_str());
+                if (live) {
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(row.inbound ? "Inbound" : "Outbound");
+                }
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(row.endpoints.source.c_str());
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(row.endpoints.destination.c_str());
                 ImGui::TableNextColumn(); ImGui::Text("%u", row.length);
                 ImGui::TableNextColumn(); ImGui::Text("%u", row.included);
+                if (live && ImGui::TableNextColumn()) ImGui::TextUnformatted(payload_label(row).c_str());
             }
             ImGui::EndTable();
         }
     }
 
-    void draw_decoder(HWND owner, const PacketView* view) {
-        if (file_.empty() || (target_ && (!view || !view->frames))) return;
+    void draw_live_preview() {
+        if (!selected_frame_) {
+            ImGui::TextDisabled("Select an observation to inspect it. Payloads appear here as they arrive.");
+            return;
+        }
+        const auto& selected = *selected_frame_;
+        ImGui::SeparatorText("Packet details");
+        ImGui::Text("%s %s  |  %s  >  %s  |  #%u",
+            selected.endpoints.protocol.c_str(), selected.inbound ? "inbound" : "outbound",
+            (selected.inbound ? selected.endpoints.destination : selected.endpoints.source).c_str(),
+            (selected.inbound ? selected.endpoints.source : selected.endpoints.destination).c_str(), selected.frame);
+        if (!selected.included) {
+            ImGui::TextDisabled("No bytes were captured for this observation.");
+            return;
+        }
+        if (ImGui::BeginTabBar("WfpPacketDetail")) {
+            if (ImGui::BeginTabItem("Payload text")) {
+                const auto bytes = payload(selected);
+                if (!bytes || bytes->empty()) ImGui::TextDisabled("This observation has no readable payload.");
+                else {
+                    ImGui::TextDisabled("%zu payload bytes. Binary characters are shown as dots.", bytes->size());
+                    if (selected.endpoints.protocol == "TCP" && could_be_tls(*bytes))
+                        ImGui::TextDisabled("Possible TLS record. This live view shows the captured bytes.");
+                    if (ImGui::BeginChild("WfpPayloadText", ImVec2(-1, -1), ImGuiChildFlags_Borders)) {
+                        ImGui::PushTextWrapPos(0.f);
+                        ImGui::TextUnformatted(selected_payload_.c_str());
+                        ImGui::PopTextWrapPos();
+                    }
+                    ImGui::EndChild();
+                }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Raw bytes")) {
+                ImGui::TextDisabled("Capture starts at the %s.",
+                    selected.transport_header ? "transport header" : "transport payload");
+                if (ImGui::BeginChild("WfpPacketBytes", ImVec2(-1, -1), ImGuiChildFlags_Borders,
+                                      ImGuiWindowFlags_HorizontalScrollbar))
+                    ImGui::TextUnformatted(selected_preview_.c_str());
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+    }
+
+    void draw_decoder(HWND owner) {
+        if (file_.empty()) return;
         ImGui::SeparatorText("Frame and TLS");
-        ImGui::BeginDisabled(capturing_.load() || decoding_.load());
+        ImGui::BeginDisabled(decoding_.load());
         ImGui::SetNextItemWidth(110);
         ImGui::InputScalar("Frame", ImGuiDataType_U32, &frame_);
         ImGui::SameLine();
@@ -531,7 +564,7 @@ private:
             ImGui::SameLine(); if (ImGui::SmallButton("Clear keys")) { key_log_.clear(); decoded_.store({}); }
         }
         ImGui::SameLine();
-        ImGui::BeginDisabled(!frame_ || (target_ && view && frame_ > view->frames));
+        ImGui::BeginDisabled(!frame_);
         if (ImGui::Button("Decode frame")) decode();
         ImGui::EndDisabled();
         ImGui::EndDisabled();
@@ -544,8 +577,7 @@ private:
                 if (!decoded->diagnostic.empty()) ImGui::TextWrapped("%s", decoded->diagnostic.c_str());
                 if (decoded->truncated) ImGui::TextDisabled("Decoder output shortened.");
             } else if (selected_frame_ && selected_frame_->frame == frame_) {
-                const auto bytes = preview(selected_frame_->bytes);
-                ImGui::TextUnformatted(bytes.c_str());
+                ImGui::TextUnformatted(selected_preview_.c_str());
                 if (selected_frame_->included > selected_frame_->bytes.size())
                     ImGui::TextDisabled("Preview limited to the first %zu bytes.", preview_limit);
             }
@@ -574,29 +606,30 @@ private:
     }
 
     std::optional<PacketTarget> target_;
-    std::filesystem::path temporary_, file_, key_log_;
+    std::filesystem::path file_, key_log_;
     std::string notice_;
-    std::size_t adapter_{};
     int duration_{30};
-    bool include_bytes_{};
     std::uint32_t frame_{1}, decoded_frame_{};
-    std::optional<PacketRow> selected_frame_;
+    std::shared_ptr<const PacketRow> selected_frame_;
+    std::string selected_preview_, selected_payload_;
+    Clock::time_point capture_started_{};
+    bool follow_{true}, show_control_{true};
     std::atomic_bool capturing_{}, decoding_{};
     std::atomic<std::shared_ptr<const PacketView>> capture_view_;
-    std::atomic<std::shared_ptr<const Adapters>> adapters_;
     std::atomic<std::shared_ptr<const PacketDecodeResult>> decoded_;
-    std::jthread enumerator_, capture_, decoder_;
+    std::jthread capture_, decoder_;
 };
 
 PacketInspector::PacketInspector() : impl_(std::make_unique<Impl>()) {}
 PacketInspector::~PacketInspector() = default;
-void PacketInspector::open(PacketTarget target) { impl_->open(std::move(target)); }
+void PacketInspector::open(PacketTarget target, int initial_seconds) { impl_->open(std::move(target), initial_seconds); }
 void PacketInspector::open_file(std::filesystem::path file, std::uint32_t initial_frame) {
     impl_->open_file(std::move(file), initial_frame);
 }
 void PacketInspector::close() { impl_->close(); }
 bool PacketInspector::file_has_frames() const { return impl_->file_has_frames(); }
 bool PacketInspector::frame_has_authenticated_data() const { return impl_->frame_has_authenticated_data(); }
+bool PacketInspector::live_has_payloads() const { return impl_->live_has_payloads(); }
 bool PacketInspector::draw(HWND owner) { return impl_->draw(owner); }
 
 }

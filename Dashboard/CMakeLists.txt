@@ -26,8 +26,8 @@ target_link_libraries(titan_dashboard_gui PUBLIC d3d11 dxgi d3dcompiler dwmapi)
 
 add_executable(TitanDashboard WIN32 Dashboard.cpp Native.cpp Session.cpp Performance.cpp ProcessActions.cpp
     ExecutionActions.cpp ProcessIcons.cpp DriverDetails.cpp NetworkActivity.cpp TraceOverview.cpp
-    PacketCapture.cpp PacketDecode.cpp PacketFile.cpp PacketFlows.cpp PacketInspector.cpp PacketTcp.cpp
-    TlsCrypto.cpp TlsRecords.cpp)
+    PacketDecode.cpp PacketFile.cpp PacketInspector.cpp PacketTcp.cpp
+    TlsCrypto.cpp TlsRecords.cpp WfpCapture.cpp)
 target_compile_features(TitanDashboard PRIVATE cxx_std_23)
 target_compile_definitions(TitanDashboard PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(TitanDashboard PRIVATE "${PROJECT_SOURCE_DIR}")
@@ -49,6 +49,10 @@ if(BUILD_TESTING)
     target_include_directories(TitanNativeTlsTests PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(TitanNativeTlsTests PRIVATE bcrypt)
     add_test(NAME native-tls COMMAND TitanNativeTlsTests)
+    add_executable(TitanWfpLiveSmoke "${PROJECT_SOURCE_DIR}/Tests/LiveWfp.cpp" WfpCapture.cpp)
+    target_include_directories(TitanWfpLiveSmoke PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(TitanWfpLiveSmoke PRIVATE advapi32 ws2_32)
+    titan_unicode(TitanWfpLiveSmoke)
 endif()
 install(FILES "${titan_imgui_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME Dear-ImGui.txt COMPONENT dashboard)
 install(FILES "${titan_implot_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME ImPlot.txt COMPONENT dashboard)
