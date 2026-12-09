@@ -23,7 +23,8 @@ typedef struct DECLSPEC_CACHEALIGN TITAN_SHARD {
 typedef struct TITAN_CONTEXT {
     EX_RUNDOWN_REF Rundown;
     PDEVICE_OBJECT Device;
-    PVOID volatile Owner;
+    PFILE_OBJECT Owner;
+    KSPIN_LOCK ConnectionLock;
     volatile LONG Closing;
     volatile LONG ConsumerGate;
     volatile LONG64 Capture;
@@ -31,6 +32,8 @@ typedef struct TITAN_CONTEXT {
     ULONG ShardCount;
     TITAN_SHARD *Shards;
     LARGE_INTEGER QpcFrequency;
+    LARGE_INTEGER EntryQpc;
+    LARGE_INTEGER ReadyQpc;
     LARGE_INTEGER RegistryCookie;
     ULONG Available;
     NTSTATUS ProcessStatus;

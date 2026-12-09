@@ -139,6 +139,35 @@ bool ipv6_tcp_offset(Bytes ip, std::size_t declared, std::size_t& offset) {
     return false;
 }
 
+bool read_tcp_header(Segment& segment, Bytes tcp, std::size_t declared, std::size_t offset) {
+    if (tcp.size() < 20) return false;
+    const auto header = static_cast<std::size_t>(tcp[12] >> 4) * 4;
+    if (header < 20 || header > tcp.size() || header > declared) return false;
+    segment.source.port = wire16(tcp, 0);
+    segment.destination.port = wire16(tcp, 2);
+    if (!segment.source.port || !segment.destination.port || segment.source == segment.destination) return false;
+    segment.sequence = wire32(tcp, 4);
+    segment.acknowledgement = wire32(tcp, 8);
+    segment.flags = tcp[13];
+    if (segment.syn() && (segment.fin() || segment.rst())) return false;
+    segment.declared_payload = declared - header;
+    segment.frame_payload_offset = offset + header;
+    segment.captured_payload = tcp.subspan(header);
+    return true;
+}
+
+std::optional<Segment> parse_segment(TcpTransportView view) {
+    if (view.ip_version != 4 && view.ip_version != 6) return std::nullopt;
+    Segment segment{};
+    segment.ip_version = static_cast<std::uint8_t>(view.ip_version);
+    segment.source.address = view.source;
+    segment.destination.address = view.destination;
+    const auto tcp = view.bytes.first(std::min<std::size_t>(view.bytes.size(), view.indicated));
+    if (!read_tcp_header(segment, tcp, view.indicated, 0) || segment.source.port != view.source_port ||
+        segment.destination.port != view.destination_port) return std::nullopt;
+    return segment;
+}
+
 std::optional<Segment> parse_segment(TcpPacketView view) {
     const auto link = link_payload(view.bytes, view.link_type);
     if (!link) return std::nullopt;
@@ -169,20 +198,7 @@ std::optional<Segment> parse_segment(TcpPacketView view) {
     const auto captured = std::min(ip.size(), declared);
     if (tcp_offset > captured || captured - tcp_offset < 20) return std::nullopt;
     const auto tcp = ip.subspan(tcp_offset, captured - tcp_offset);
-    const auto tcp_header = static_cast<std::size_t>(tcp[12] >> 4) * 4;
-    if (tcp_header < 20 || tcp_header > tcp.size()) return std::nullopt;
-    segment.source.port = wire16(tcp, 0);
-    segment.destination.port = wire16(tcp, 2);
-    if (!segment.source.port || !segment.destination.port || segment.source == segment.destination) {
-        return std::nullopt;
-    }
-    segment.sequence = wire32(tcp, 4);
-    segment.acknowledgement = wire32(tcp, 8);
-    segment.flags = tcp[13];
-    if (segment.syn() && (segment.fin() || segment.rst())) return std::nullopt;
-    segment.declared_payload = declared - tcp_offset - tcp_header;
-    segment.frame_payload_offset = link->offset + tcp_offset + tcp_header;
-    segment.captured_payload = tcp.subspan(tcp_header);
+    if (!read_tcp_header(segment, tcp, declared - tcp_offset, link->offset + tcp_offset)) return std::nullopt;
     return segment;
 }
 
@@ -386,8 +402,8 @@ std::optional<TcpSelectedPayload> selected_range(const Stream& stream, const Seg
 }
 
 struct TcpReassembler::State {
-    explicit State(TcpPacketView frame)
-        : selected_frame(frame.frame), interface_identity(frame.interface_identity), selected(parse_segment(frame)) {
+    State(std::uint32_t frame, std::optional<std::uint64_t> source_interface, std::optional<Segment> segment)
+        : selected_frame(frame), interface_identity(source_interface), selected(std::move(segment)) {
         if (!selected_frame) selected.reset();
         if (selected) {
             const auto payload = selected->captured_payload;
@@ -396,6 +412,7 @@ struct TcpReassembler::State {
         }
     }
 
+    bool consume(std::uint32_t frame, const std::optional<Segment>& parsed);
     std::uint32_t selected_frame{};
     std::optional<std::uint64_t> interface_identity;
     std::optional<Segment> selected;
@@ -408,7 +425,10 @@ struct TcpReassembler::State {
     bool finished{};
 };
 
-TcpReassembler::TcpReassembler(TcpPacketView selected) : state_(std::make_unique<State>(selected)) {}
+TcpReassembler::TcpReassembler(TcpPacketView selected)
+    : state_(std::make_unique<State>(selected.frame, selected.interface_identity, parse_segment(selected))) {}
+TcpReassembler::TcpReassembler(TcpTransportView selected)
+    : state_(std::make_unique<State>(selected.frame, std::nullopt, parse_segment(selected))) {}
 TcpReassembler::~TcpReassembler() = default;
 
 bool TcpReassembler::ready() const noexcept {
@@ -416,46 +436,52 @@ bool TcpReassembler::ready() const noexcept {
 }
 
 bool TcpReassembler::consume(TcpPacketView packet) {
-    auto& state = *state_;
-    if (!ready() || state.stopped || state.finished) return false;
-    if (packet.frame <= state.last_read) {
-        state.changed = true;
-        state.stopped = true;
+    return state_->consume(packet.frame, packet.interface_identity == state_->interface_identity ?
+                           parse_segment(packet) : std::nullopt);
+}
+
+bool TcpReassembler::consume(TcpTransportView packet) {
+    return state_->consume(packet.frame, parse_segment(packet));
+}
+
+bool TcpReassembler::State::consume(std::uint32_t frame, const std::optional<Segment>& parsed) {
+    if (!selected || stopped || finished) return false;
+    if (frame <= last_read) {
+        changed = true;
+        stopped = true;
         return false;
     }
-    state.last_read = packet.frame;
+    last_read = frame;
 
-    const auto parsed = packet.interface_identity == state.interface_identity ?
-        parse_segment(packet) : std::nullopt;
-    const auto& target = *state.selected;
+    const auto& target = *selected;
     const bool compatible = parsed && parsed->ip_version == target.ip_version &&
         parsed->vlan_count == target.vlan_count && parsed->vlans == target.vlans;
     const bool forward = compatible && parsed->source == target.source && parsed->destination == target.destination;
     const bool reverse = compatible && parsed->source == target.destination && parsed->destination == target.source;
-    if (packet.frame == state.selected_frame) {
+    if (frame == selected_frame) {
         const bool same = forward && parsed->sequence == target.sequence &&
             parsed->flags == target.flags && parsed->acknowledgement == target.acknowledgement &&
             parsed->declared_payload == target.declared_payload &&
             parsed->frame_payload_offset == target.frame_payload_offset &&
-            std::ranges::equal(parsed->captured_payload, state.selected_bytes);
+            std::ranges::equal(parsed->captured_payload, selected_bytes);
         if (!same) {
-            state.changed = true;
-            state.stopped = true;
+            changed = true;
+            stopped = true;
             return false;
         }
     }
     if (!forward && !reverse) return true;
 
     const std::size_t direction = forward ? 0 : 1;
-    if (state.generation.boundary(*parsed, direction)) {
-        if (state.found) {
-            state.stopped = true;
+    if (generation.boundary(*parsed, direction)) {
+        if (found) {
+            stopped = true;
             return false;
         }
-        state.generation = {};
+        generation = {};
     }
-    state.generation.add(*parsed, direction, packet.frame);
-    if (packet.frame == state.selected_frame) state.found = true;
+    generation.add(*parsed, direction, frame);
+    if (frame == selected_frame) found = true;
     return true;
 }
 

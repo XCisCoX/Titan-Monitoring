@@ -23,11 +23,6 @@ static NTSTATUS TitanFinish(PIRP Irp, NTSTATUS Status, ULONG_PTR Written)
     return Status;
 }
 
-static PFILE_OBJECT TitanOwner(VOID)
-{
-    return InterlockedCompareExchangePointer(&Titan.Owner, NULL, NULL);
-}
-
 static NTSTATUS TitanOpen(PFILE_OBJECT File)
 {
     if (File->FileName.Length != 0 || File->RelatedFileObject != NULL) {
@@ -37,22 +32,30 @@ static NTSTATUS TitanOpen(PFILE_OBJECT File)
         return STATUS_DELETE_PENDING;
     }
 
-    if (InterlockedCompareExchangePointer(&Titan.Owner, File, NULL) != NULL) {
-        return STATUS_SHARING_VIOLATION;
+    KIRQL irql;
+    KeAcquireSpinLock(&Titan.ConnectionLock, &irql);
+    NTSTATUS status = STATUS_SHARING_VIOLATION;
+    if (Titan.Owner == NULL) {
+        Titan.Owner = File;
+        status = STATUS_SUCCESS;
     }
-    return STATUS_SUCCESS;
+    KeReleaseSpinLock(&Titan.ConnectionLock, irql);
+    return status;
 }
 
 static VOID TitanDisconnect(PFILE_OBJECT File)
 {
-    if (TitanOwner() == File) {
+    KIRQL irql;
+    KeAcquireSpinLock(&Titan.ConnectionLock, &irql);
+    if (Titan.Owner == File && File != NULL) {
         ULONG next = TitanEpoch(TitanCaptureState()) + 1u;
         if (next == 0) {
             next = 1;
         }
         InterlockedExchange64(&Titan.Capture, (LONG64)((UINT64)next << 32));
-        InterlockedExchangePointer(&Titan.Owner, NULL);
+        Titan.Owner = NULL;
     }
+    KeReleaseSpinLock(&Titan.ConnectionLock, irql);
 }
 
 static VOID TitanQuery(TITAN_DRIVER_HEALTH *Health)
@@ -79,7 +82,7 @@ static VOID TitanQuery(TITAN_DRIVER_HEALTH *Health)
     Health->registry_status = Titan.RegistryStatus;
 }
 
-static NTSTATUS TitanConfigure(ULONG Mask, UINT64 Capture)
+static NTSTATUS TitanConfigure(PFILE_OBJECT File, ULONG Mask, UINT64 Capture)
 {
     if ((Mask & ~((ULONG)TITAN_MASK_ALL)) != 0) {
         return STATUS_INVALID_PARAMETER;
@@ -88,9 +91,16 @@ static NTSTATUS TitanConfigure(ULONG Mask, UINT64 Capture)
         return STATUS_NOT_SUPPORTED;
     }
 
-    UINT64 replacement = (Capture & 0xFFFFFFFF00000000ULL) | Mask;
-    return InterlockedCompareExchange64(&Titan.Capture, (LONG64)replacement, (LONG64)Capture) ==
-           (LONG64)Capture ? STATUS_SUCCESS : STATUS_FILE_CLOSED;
+    KIRQL irql;
+    KeAcquireSpinLock(&Titan.ConnectionLock, &irql);
+    NTSTATUS status = STATUS_FILE_CLOSED;
+    if (Titan.Owner == File && TitanCaptureState() == Capture) {
+        UINT64 replacement = (Capture & 0xFFFFFFFF00000000ULL) | Mask;
+        InterlockedExchange64(&Titan.Capture, (LONG64)replacement);
+        status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&Titan.ConnectionLock, irql);
+    return status;
 }
 
 static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written)
@@ -99,16 +109,20 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
     ULONG input = Stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG output = Stack->Parameters.DeviceIoControl.OutputBufferLength;
     PVOID buffer = Irp->AssociatedIrp.SystemBuffer;
+    KIRQL irql;
+    KeAcquireSpinLock(&Titan.ConnectionLock, &irql);
+    BOOLEAN ownsConnection = Titan.Owner == Stack->FileObject && Stack->FileObject != NULL;
     UINT64 capture = TitanCaptureState();
-
-    if (TitanOwner() != Stack->FileObject || Stack->FileObject == NULL) {
+    KeReleaseSpinLock(&Titan.ConnectionLock, irql);
+    if (!ownsConnection) {
         return STATUS_FILE_CLOSED;
     }
     NTSTATUS access = IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA | FILE_WRITE_DATA);
     if (!NT_SUCCESS(access)) {
         return access;
     }
-    if (code != TITAN_IOCTL_QUERY && code != TITAN_IOCTL_CONFIGURE && code != TITAN_IOCTL_READ) {
+    if (code != TITAN_IOCTL_QUERY && code != TITAN_IOCTL_CONFIGURE && code != TITAN_IOCTL_READ &&
+        code != TITAN_IOCTL_TIMING) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     if (input != sizeof(TITAN_DRIVER_REQUEST) || buffer == NULL) {
@@ -137,7 +151,21 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
         *Written = sizeof(TITAN_DRIVER_HEALTH);
         return STATUS_SUCCESS;
     case TITAN_IOCTL_CONFIGURE:
-        return output == 0 ? TitanConfigure(request.arg, capture) : STATUS_INVALID_PARAMETER;
+        return output == 0 ? TitanConfigure(Stack->FileObject, request.arg, capture) : STATUS_INVALID_PARAMETER;
+    case TITAN_IOCTL_TIMING: {
+        if (request.arg != 0) return STATUS_INVALID_PARAMETER;
+        if (output < sizeof(TITAN_DRIVER_TIMING)) return STATUS_BUFFER_TOO_SMALL;
+        TITAN_DRIVER_TIMING *timing = buffer;
+        RtlZeroMemory(timing, sizeof(*timing));
+        timing->version = TITAN_DRIVER_VERSION;
+        timing->size = sizeof(*timing);
+        timing->qpc_frequency = (UINT64)Titan.QpcFrequency.QuadPart;
+        timing->entry_qpc = (UINT64)Titan.EntryQpc.QuadPart;
+        timing->ready_qpc = (UINT64)Titan.ReadyQpc.QuadPart;
+        timing->lifecycle_buffer_bytes = (UINT64)sizeof(TITAN_SHARD) * Titan.ShardCount;
+        *Written = sizeof(*timing);
+        return STATUS_SUCCESS;
+    }
     case TITAN_IOCTL_READ: {
         if (request.arg == 0 || request.arg > TITAN_DRIVER_MAX_BATCH) {
             return STATUS_INVALID_PARAMETER;
@@ -232,10 +260,11 @@ VOID TitanUnload(PDRIVER_OBJECT Driver)
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 {
+    Titan.EntryQpc = KeQueryPerformanceCounter(&Titan.QpcFrequency);
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     ExInitializeRundownProtection(&Titan.Rundown);
+    KeInitializeSpinLock(&Titan.ConnectionLock);
     Titan.Capture = 1LL << 32;
-    (VOID)KeQueryPerformanceCounter(&Titan.QpcFrequency);
     NTSTATUS status = TitanAllocateBuffers();
     if (!NT_SUCCESS(status)) {
         return status;
@@ -268,6 +297,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 
     TitanRegisterSources(Driver, RegistryPath);
     (VOID)TitanPacketInitialize(Driver);
+    Titan.ReadyQpc = KeQueryPerformanceCounter(NULL);
     Titan.Device->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }

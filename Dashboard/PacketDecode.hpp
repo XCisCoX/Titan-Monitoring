@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Dashboard/PacketTcp.hpp"
+
 #include <cstdint>
 #include <cstddef>
 #include <filesystem>
@@ -21,5 +23,8 @@ struct PacketDecodeResult {
 // Run on a worker. Diagnostics and decoded bytes are returned in memory.
 PacketDecodeResult decode_packet(const std::filesystem::path& capture, std::uint32_t frame,
                                  const std::filesystem::path& key_log = {}, std::stop_token stop = {});
+PacketDecodeResult decode_live_packet(TcpTransportView selected, std::span<const TcpTransportView> packets,
+                                      const std::filesystem::path& key_log, bool capture_limited,
+                                      std::stop_token stop = {});
 
 }

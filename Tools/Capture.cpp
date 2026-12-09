@@ -1,6 +1,7 @@
 #include "Collector/Trace.hpp"
 #include "Collector/SymbolEngine/Symbols.hpp"
 #include "CorrelationEngine/Scheduling.hpp"
+#include "CorrelationEngine/DriverProfiler.hpp"
 #include "MetricsEngine/Statistics.hpp"
 #include "SDK/TitanInstrumentation.hpp"
 #include "Shared/Utf.hpp"
@@ -67,11 +68,13 @@ enum class Format { summary, csv, json, perfetto };
 
 struct Arguments {
     titan::TraceOptions trace;
-    std::wstring archive_input, archive_output, symbol_dir;
+    std::wstring archive_input, archive_output, symbol_dir, compare;
+    std::string workload;
     unsigned seconds{15}, pid{titan::unknown_id}, excluded_pid{titan::unknown_id};
     std::vector<std::regex> process_rules, exclusions;
     bool statistics{};
     bool findings{};
+    bool driver_report{}, boot_analysis{};
     Format format{};
 };
 
@@ -79,7 +82,8 @@ int usage() {
     std::cerr << "Usage: TitanCLI [--input trace.etl | --record new.etl] [--seconds N]\n"
                  " [--archive new.titan | --archive-input trace.titan]\n"
                  " [--symbol-dir DIRECTORY]\n"
-                 " [--mode lightweight|balanced|deep] [--stacks] [--circular] [--max-mb N] [--reorder-ms N]\n"
+                 " [--mode lightweight|balanced|deep] [--stacks] [--pool] [--driver-io] [--circular] [--max-mb N] [--reorder-ms N]\n"
+                 " [--driver-report] [--compare baseline.etl|baseline.titan] [--workload LABEL] [--boot-analysis]\n"
                  " [--user-only] [--provider {GUID}] [--sdk] [--pid N] [--exclude-pid N]\n"
                  " [--process REGEX] [--exclude-process REGEX]\n"
                  " [--stats] [--findings] [--format summary|csv|json|perfetto]\n";
@@ -91,6 +95,10 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
         const std::wstring_view key = argv[i];
         if (key == L"--user-only") args.trace.system = false;
         else if (key == L"--stacks") args.trace.stack_sampling = true;
+        else if (key == L"--pool") args.trace.pool_tracing = true;
+        else if (key == L"--driver-io") args.trace.driver_io = true;
+        else if (key == L"--driver-report") args.driver_report = true;
+        else if (key == L"--boot-analysis") args.boot_analysis = args.driver_report = true;
         else if (key == L"--sdk") args.trace.providers.push_back(titan::instrumentation::provider);
         else if (key == L"--circular") args.trace.circular = true;
         else if (key == L"--stats") args.statistics = true;
@@ -103,6 +111,8 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
             else if (key == L"--archive") args.archive_output = value;
             else if (key == L"--archive-input") args.archive_input = value;
             else if (key == L"--symbol-dir") args.symbol_dir = value;
+            else if (key == L"--compare") { args.compare = value; args.driver_report = true; }
+            else if (key == L"--workload") { if (value.size() > 1024) return false; args.workload = titan::utf8(value); }
             else if (key == L"--seconds") {
                 if (!integer(value, args.seconds) || !args.seconds || args.seconds > 86400) return false;
             } else if (key == L"--pid") {
@@ -142,8 +152,188 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
         }
     }
     if (!args.symbol_dir.empty() && args.archive_input.empty() && args.trace.input.empty()) return false;
+    if (args.boot_analysis && args.trace.input.empty() && args.archive_input.empty()) return false;
+    if (args.driver_report && args.format == Format::perfetto) return false;
     return args.archive_input.empty() ||
         (args.trace.input.empty() && args.trace.recording.empty() && args.archive_output.empty());
+}
+
+template<class T>
+void optional_value(std::optional<T> value, const char* unavailable = "null") {
+    if (value) std::cout << *value;
+    else std::cout << unavailable;
+}
+
+std::optional<double> boot_delay(const titan::TraceStats& trace) {
+    if (trace.boot_filetime > 0 && trace.start_filetime >= trace.boot_filetime)
+        return (trace.start_filetime - trace.boot_filetime) / 10'000'000.;
+    return {};
+}
+
+std::optional<double> p99(const titan::DriverLatency& timing) {
+    return timing.recent ? std::optional(timing.recent->p99 * 1e6) : std::nullopt;
+}
+
+void print_driver_report(const Arguments& args, const titan::DriverReport& report, const titan::TraceStats& trace,
+                         const titan::DriverReport* baseline, titan::Symbols* symbols) {
+    using titan::DriverUsage;
+    const auto status = [](const DriverUsage& d) {
+        if (d.lifecycle_uncertain) return "uncertain";
+        if (d.active) return "observed mapped";
+        if (d.image && d.image->unload_seconds) return "observed unloaded";
+        return "unavailable";
+    };
+    const auto os = trace.os_major ? std::to_string(trace.os_major) + "." + std::to_string(trace.os_minor) +
+        "." + std::to_string(trace.os_build) : std::string{};
+    const auto sample_share = [&](const DriverUsage& d) -> std::optional<double> {
+        if (!report.delivered_samples || (!d.samples && !d.active)) return {};
+        return 100. * d.samples / report.delivered_samples;
+    };
+    const auto base_match = [&](const DriverUsage& d) -> const DriverUsage* {
+        if (!baseline) return nullptr;
+        const auto previous = std::ranges::lower_bound(baseline->drivers, d.path, {}, &DriverUsage::path);
+        return previous != baseline->drivers.end() && previous->path == d.path ? &*previous : nullptr;
+    };
+    const auto cpu_delta = [&](const DriverUsage& d) -> std::optional<double> {
+        const auto* previous = base_match(d);
+        if (report.partial || !baseline || baseline->partial || !previous || !previous->cpu_windows ||
+            !d.cpu_windows || !baseline->logical_processors || baseline->logical_processors != report.logical_processors ||
+            !report.sampling_interval_100ns || report.sampling_interval_100ns != baseline->sampling_interval_100ns) return {};
+        return d.cpu_windows->mean - previous->cpu_windows->mean;
+    };
+    if (args.format == Format::csv)
+        std::cout << "path,status,image_size,pe_stamp,window_s,samples,sample_share_pct,capacity_pct,"
+                     "exclusive_cpu_s,inclusive_samples,dpc_count,dpc_p99_us,isr_count,isr_p99_us,irp_dispatch,"
+                     "irp_return_p99_us,paged_b,nonpaged_b,pool_allocated_b,pool_freed_b,os,logical_processors,"
+                     "sample_interval_100ns,loss_known,events_lost,buffers_lost,partial,workload,baseline_cpu_delta_pp\n";
+    else if (args.format == Format::json) {
+        std::cout << "{\"schema\":1,\"workload\":" << json(args.workload)
+                  << ",\"source\":" << json(args.archive_input.empty() ? (args.trace.input.empty() ? "live ETW" : "ETL") : "TITAN archive")
+                  << ",\"osVersion\":" << (os.empty() ? "null" : json(os)) << ",\"logicalProcessors\":";
+        optional_value(report.logical_processors ? std::optional(report.logical_processors) :
+                       (trace.logical_processors ? std::optional<std::uint64_t>(trace.logical_processors) : std::nullopt));
+        std::cout << ",\"sampleInterval100ns\":";
+        optional_value(report.sampling_interval_100ns ? std::optional(report.sampling_interval_100ns) : std::nullopt);
+        std::cout << ",\"bootAnalysis\":" << (args.boot_analysis ? "true" : "false") << ",\"bootToSessionStartSeconds\":";
+        optional_value(boot_delay(trace));
+        std::cout << ",\"observedFromSeconds\":" << report.observed_start
+                  << ",\"observedThroughSeconds\":" << report.observed_end
+                  << ",\"windowSeconds\":" << report.window_seconds
+                  << ",\"clockFrequency\":" << trace.clock_frequency
+                  << ",\"startFiletime\":" << (trace.start_filetime ? json(std::to_string(trace.start_filetime)) : "null")
+                  << ",\"monitoringOverheadPct\":null,\"partial\":" << (report.partial ? "true" : "false")
+                  << ",\"eventsLost\":";
+        optional_value(trace.loss_known ? std::optional(trace.events_lost) : std::nullopt);
+        std::cout << ",\"buffersLost\":";
+        optional_value(trace.loss_known ? std::optional(trace.buffers_lost) : std::nullopt);
+        std::cout << ",\"unassignedCpuSamples\":" << report.unassigned_samples
+                  << ",\"poolRecords\":" << report.pool_records << ",\"poolUnassigned\":" << report.pool_unknown
+                  << ",\"unmatchedPoolFrees\":" << report.unmatched_frees << ",\"correlationDrops\":" << report.correlation_drops
+                  << ",\"provenance\":{\"cpu\":\"sampled ETW PerfInfo\",\"interrupts\":\"ETW routine elapsed time\","
+                     "\"pool\":\"stack-inferred ETW owner and correlated pool lifetime\","
+                     "\"irp\":\"ETW dispatch call to return\"},\"drivers\":[";
+    } else {
+        std::cout << report.drivers.size() << " kernel image paths observed over "
+                  << report.observed_end - report.observed_start << " s. "
+                  << report.kernel_samples << " exclusive kernel samples, "
+                  << report.unassigned_samples << " samples without module attribution.\n";
+        if (args.boot_analysis) {
+            std::cout << "ETL header interval from boot to session start (seconds) ";
+            optional_value(boot_delay(trace), "unavailable");
+            std::cout << '\n';
+        }
+    }
+    bool first = true;
+    for (const auto& d : report.drivers) {
+        const auto dispatches = d.irp.count ? std::optional(d.irp.count) : std::nullopt;
+        const auto pool = [&](std::uint64_t value) { return d.pool.allocations ? std::optional(value) : std::nullopt; };
+        const auto count = [](const titan::DriverLatency& m) { return m.count ? std::optional(m.count) : std::nullopt; };
+        if (args.format == Format::csv) {
+            std::cout << csv(d.path) << ',' << csv(status(d)) << ',';
+            optional_value(d.image ? std::optional(d.image->size) : std::nullopt, "");
+            std::cout << ',';
+            optional_value(d.image && d.image->stamp ? std::optional(d.image->stamp) : std::nullopt, "");
+            std::cout << ',' << report.window_seconds << ',';
+            optional_value(sample_share(d) ? std::optional(d.samples) : std::nullopt, "");
+            std::cout << ','; optional_value(sample_share(d), "");
+            std::cout << ','; optional_value(d.current_capacity, "");
+            std::cout << ','; optional_value(d.estimated_cpu_seconds, "");
+            std::cout << ','; optional_value(d.inclusive_samples ? std::optional(d.inclusive_samples) : std::nullopt, "");
+            std::cout << ','; optional_value(count(d.dpc), "");
+            std::cout << ','; optional_value(p99(d.dpc), "");
+            std::cout << ','; optional_value(count(d.isr), "");
+            std::cout << ','; optional_value(p99(d.isr), "");
+            std::cout << ','; optional_value(dispatches, "");
+            std::cout << ','; optional_value(p99(d.irp), "");
+            std::cout << ','; optional_value(pool(d.pool.paged), "");
+            std::cout << ','; optional_value(pool(d.pool.nonpaged), "");
+            std::cout << ','; optional_value(pool(d.pool.bytes_allocated), "");
+            std::cout << ','; optional_value(pool(d.pool.bytes_freed), "");
+            std::cout << ',' << csv(os) << ',';
+            if (report.logical_processors || trace.logical_processors)
+                std::cout << (report.logical_processors ? report.logical_processors : trace.logical_processors);
+            std::cout << ',';
+            if (report.sampling_interval_100ns) std::cout << report.sampling_interval_100ns;
+            std::cout << ',' << trace.loss_known << ',';
+            if (trace.loss_known) std::cout << trace.events_lost;
+            std::cout << ',';
+            if (trace.loss_known) std::cout << trace.buffers_lost;
+            std::cout << ',' << report.partial << ',' << csv(args.workload) << ',';
+            optional_value(cpu_delta(d), "");
+            std::cout << '\n';
+        } else if (args.format == Format::json) {
+            if (!first) std::cout << ',';
+            first = false;
+            std::cout << "\n{\"path\":" << json(d.path) << ",\"status\":" << json(status(d)) << ",\"imageSize\":";
+            optional_value(d.image ? std::optional(d.image->size) : std::nullopt);
+            std::cout << ",\"peStamp\":";
+            optional_value(d.image && d.image->stamp ? std::optional(d.image->stamp) : std::nullopt);
+            std::cout << ",\"loadSecond\":";
+            optional_value(d.image && !d.image->rundown ? std::optional(d.image->first_seconds) : std::nullopt);
+            std::cout << ",\"unloadSecond\":"; optional_value(d.image ? d.image->unload_seconds : std::nullopt);
+            std::cout << ",\"sessionExclusiveSamples\":";
+            optional_value(d.session_samples ? std::optional(d.session_samples) : std::nullopt);
+            std::cout << ",\"sampleSharePct\":"; optional_value(sample_share(d));
+            std::cout << ",\"capacityPct\":"; optional_value(d.current_capacity);
+            std::cout << ",\"exclusiveCpuSeconds\":"; optional_value(d.estimated_cpu_seconds);
+            std::cout << ",\"inclusiveSamples\":"; optional_value(d.inclusive_samples ? std::optional(d.inclusive_samples) : std::nullopt);
+            std::cout << ",\"windowMeanCpuPct\":"; optional_value(d.cpu_windows ? std::optional(d.cpu_windows->mean) : std::nullopt);
+            std::cout << ",\"baselineCpuDeltaPp\":"; optional_value(cpu_delta(d));
+            std::cout << ",\"dpcCount\":"; optional_value(count(d.dpc));
+            std::cout << ",\"dpcP99Us\":"; optional_value(p99(d.dpc));
+            std::cout << ",\"isrCount\":"; optional_value(count(d.isr));
+            std::cout << ",\"isrP99Us\":"; optional_value(p99(d.isr));
+            std::cout << ",\"irpDispatches\":"; optional_value(dispatches);
+            std::cout << ",\"irpReturnP99Us\":"; optional_value(p99(d.irp));
+            std::cout << ",\"pagedBytes\":"; optional_value(pool(d.pool.paged));
+            std::cout << ",\"nonpagedBytes\":"; optional_value(pool(d.pool.nonpaged));
+            std::cout << ",\"poolAllocatedBytes\":"; optional_value(pool(d.pool.bytes_allocated));
+            std::cout << ",\"poolFreedBytes\":"; optional_value(pool(d.pool.bytes_freed));
+            std::cout << ",\"hotspots\":[";
+            bool first_hotspot = true;
+            for (const auto& hit : d.hotspots) {
+                if (!first_hotspot) std::cout << ',';
+                first_hotspot = false;
+                std::cout << "{\"rva\":" << hit.rva << ",\"stamp\":" << hit.stamp
+                          << ",\"exclusive\":" << hit.exclusive << ",\"inclusive\":" << hit.inclusive;
+                if (symbols) if (const auto symbol = symbols->resolve(d.path, hit.stamp, hit.size, hit.rva))
+                    std::cout << ",\"symbol\":" << json(symbol->name) << ",\"displacement\":" << symbol->displacement
+                              << ",\"symbolSource\":" << json(symbol->export_only ? "PE export" : "PDB");
+                std::cout << '}';
+            }
+            std::cout << "]}";
+        } else if (d.session_samples || d.dpc.count || d.isr.count || args.boot_analysis) {
+            std::cout << d.path << "  " << status(d);
+            if (d.session_samples) std::cout << "  " << d.session_samples << " samples";
+            if (d.dpc.timed) std::cout << "  DPC " << d.dpc.total * 1000 << " ms";
+            if (d.isr.timed) std::cout << "  ISR " << d.isr.total * 1000 << " ms";
+            if (args.boot_analysis && d.image && !d.image->rundown)
+                std::cout << "  observed load " << d.image->first_seconds << " s";
+            if (const auto delta = cpu_delta(d)) std::cout << "  CPU change " << *delta << " pp";
+            std::cout << '\n';
+        }
+    }
+    if (args.format == Format::json) std::cout << "\n]}\n";
 }
 
 class Presenter {
@@ -151,14 +341,22 @@ public:
     explicit Presenter(const Arguments& args) : args_(args) {
         if (!args.symbol_dir.empty()) symbols_ = std::make_unique<titan::Symbols>(args.symbol_dir);
         std::cout << std::setprecision(17);
+        if (args_.driver_report) {
+            profiler_ = std::make_unique<titan::DriverProfiler>();
+            return;
+        }
         if (args_.format == Format::csv)
             std::cout << "raw,related_raw,seconds,kind,quality,pid,tid,cpu,opcode,version,event_id,provider,activity,value,module,symbol,symbol_source,name\n";
         if (args_.format == Format::perfetto) std::cout << "{\"traceEvents\":[\n";
         if (args_.format == Format::json) std::cout << "[\n";
     }
 
-    void consume(const titan::Event& e) {
+    void consume(const titan::Event& e, const titan::TraceStats& trace) {
         const auto observation = correlation_.consume(e);
+        if (profiler_) {
+            profiler_->consume(e, observation, correlation_.kernel_images(), trace);
+            return;
+        }
         auto pid = observation.running ? observation.running->process.id : e.pid;
         if (pid == titan::unknown_id && e.tid != titan::unknown_id &&
             (e.kind == titan::Kind::sample || e.kind == titan::Kind::disk_read ||
@@ -262,7 +460,12 @@ public:
         if (!std::cout) throw std::ios_base::failure("export failed");
     }
 
-    void finish(const titan::TraceStats& s) const {
+    void finish(const titan::TraceStats& s, const titan::DriverReport* baseline) {
+        if (profiler_) {
+            profiler_->finish(correlation_.kernel_images());
+            print_driver_report(args_, profiler_->report(s), s, baseline, symbols_.get());
+            return;
+        }
         if (args_.format == Format::perfetto) std::cout << "\n]}\n";
         if (args_.format == Format::json) std::cout << "\n]\n";
         std::cerr << "events=" << s.events << " selected=" << selected_ << " malformed=" << s.malformed
@@ -382,6 +585,7 @@ private:
     }
     const Arguments& args_;
     titan::Correlation correlation_;
+    std::unique_ptr<titan::DriverProfiler> profiler_;
     std::unique_ptr<titan::Symbols> symbols_;
     std::uint64_t symbol_attempts_{}, symbol_resolved_{};
     std::uint64_t findings_{};
@@ -422,21 +626,42 @@ int wmain(int argc, wchar_t** argv) {
         const auto sink = [&](const titan::Event& event) {
             try {
                 if (archive) archive->append(event);
-                view.consume(event);
+                view.consume(event, stats);
             } catch (...) {
                 failure = std::current_exception();
                 throw;
             }
         };
         if (!args.archive_input.empty()) {
-            stats = titan::replay_archive(args.archive_input, sink, stop_source.get_token());
+            stats = titan::replay_archive(args.archive_input, sink, stop_source.get_token(), -INFINITY, INFINITY, &stats);
         } else {
             status = titan::run_trace(args.trace, sink, stop_source.get_token(), stats);
         }
         if (failure) std::rethrow_exception(failure);
         if (archive && status == ERROR_SUCCESS && (args.trace.input.empty() || !stop_source.stop_requested()))
             archive->finish(stats);
-        view.finish(stats);
+        std::optional<titan::DriverReport> baseline;
+        if (!args.compare.empty() && status == ERROR_SUCCESS) {
+            titan::Correlation correlation;
+            titan::DriverProfiler profile;
+            titan::TraceStats evidence;
+            const auto collect = [&](const titan::Event& e) {
+                const auto observation = correlation.consume(e);
+                profile.consume(e, observation, correlation.kernel_images(), evidence);
+            };
+            const auto extension = std::filesystem::path(args.compare).extension().wstring();
+            if (CompareStringOrdinal(extension.c_str(), -1, L".titan", -1, TRUE) == CSTR_EQUAL)
+                evidence = titan::replay_archive(args.compare, collect, stop_source.get_token(), -INFINITY, INFINITY, &evidence);
+            else {
+                titan::TraceOptions options;
+                options.input = args.compare;
+                const auto error = titan::run_trace(options, collect, stop_source.get_token(), evidence);
+                if (error != ERROR_SUCCESS) throw std::runtime_error("Baseline ETL could not be read, Windows status " + std::to_string(error));
+            }
+            profile.finish(correlation.kernel_images());
+            baseline = profile.report(evidence);
+        }
+        view.finish(stats, baseline ? &*baseline : nullptr);
     } catch (const std::exception& failure) {
         std::cerr << failure.what() << '\n';
         status = ERROR_GEN_FAILURE;

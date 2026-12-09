@@ -10,7 +10,7 @@
 namespace titan {
 namespace {
 constexpr int schema_id = 1414091841;
-constexpr int schema_version = 4;
+constexpr int schema_version = 5;
 constexpr std::size_t maximum_block = 2u * 1024u * 1024u;
 constexpr std::size_t target_block = 512u * 1024u;
 constexpr std::size_t max_name = 128u * 1024u, max_frames = 256;
@@ -71,7 +71,7 @@ bool decode(std::span<const unsigned char>& input, Event& event) {
     std::uint8_t kind{}, flags{};
     std::uint32_t name_length{};
     std::uint16_t frame_count{};
-    if (!take(input, kind) || kind > static_cast<unsigned>(Kind::driver) ||
+    if (!take(input, kind) || kind > static_cast<unsigned>(Kind::pmc_sample) ||
         !take(input, flags) || (flags & ~known_flags) ||
         !take(input, event.opcode) || !take(input, event.version) ||
         !take(input, event.wait_reason) || !take(input, event.thread_state) ||
@@ -128,7 +128,8 @@ public:
                "CREATE TABLE trace(id INTEGER PRIMARY KEY CHECK(id=1), complete INTEGER NOT NULL,"
                "malformed INTEGER, eventsLost INTEGER, buffersLost INTEGER, ordered INTEGER,"
                "freq INTEGER, origin INTEGER, clock INTEGER, lossKnown INTEGER, evicted INTEGER NOT NULL,"
-               "forced INTEGER, late INTEGER);"
+               "forced INTEGER, late INTEGER, osMajor INTEGER, osMinor INTEGER, osBuild INTEGER,"
+               "processors INTEGER, bootTime INTEGER, startTime INTEGER);"
                "INSERT INTO trace(id,complete,evicted) VALUES(1,0,0); COMMIT;");
         staging.reserve(target_block + max_name + max_frames * sizeof(std::uint64_t) + 128);
         compression.reset(ZSTD_createCCtx());
@@ -218,7 +219,8 @@ void ArchiveWriter::append(const Event& event) { impl_->append(event); }
 void ArchiveWriter::finish(const TraceStats& stats) {
     impl_->flush();
     sqlite::Query query(impl_->db, "UPDATE trace SET complete=1,malformed=?,eventsLost=?,buffersLost=?,"
-        "ordered=?,freq=?,origin=?,clock=?,lossKnown=?,forced=?,late=? WHERE id=1");
+        "ordered=?,freq=?,origin=?,clock=?,lossKnown=?,forced=?,late=?,osMajor=?,osMinor=?,osBuild=?,"
+        "processors=?,bootTime=?,startTime=? WHERE id=1");
     query.bind_integer(1, static_cast<std::int64_t>(stats.malformed));
     query.bind_integer(2, static_cast<std::int64_t>(stats.events_lost));
     query.bind_integer(3, static_cast<std::int64_t>(stats.buffers_lost));
@@ -229,16 +231,22 @@ void ArchiveWriter::finish(const TraceStats& stats) {
     query.bind_integer(8, stats.loss_known);
     query.bind_integer(9, static_cast<std::int64_t>(stats.reorder_forced));
     query.bind_integer(10, static_cast<std::int64_t>(stats.late_delivered));
+    query.bind_integer(11, stats.os_major);
+    query.bind_integer(12, stats.os_minor);
+    query.bind_integer(13, stats.os_build);
+    query.bind_integer(14, stats.logical_processors);
+    query.bind_integer(15, stats.boot_filetime);
+    query.bind_integer(16, stats.start_filetime);
     query.next();
 }
 
 TraceStats replay_archive(const std::wstring& path, const std::function<void(const Event&)>& sink,
-                          std::stop_token token, double from, double to) {
+                          std::stop_token token, double from, double to, TraceStats* progress) {
     if (std::isnan(from) || std::isnan(to) || from > to) throw std::invalid_argument("Invalid archive time range");
     sqlite::Connection db(path, sqlite::read_only);
     db.sql("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;");
-    if (scalar(db, "PRAGMA application_id;") != schema_id ||
-        scalar(db, "PRAGMA user_version;") != schema_version)
+    const auto version = scalar(db, "PRAGMA user_version;");
+    if (scalar(db, "PRAGMA application_id;") != schema_id || (version != 4 && version != schema_version))
         throw std::runtime_error("Unsupported TITAN archive schema");
     TraceStats result;
     {
@@ -258,6 +266,17 @@ TraceStats replay_archive(const std::wstring& path, const std::function<void(con
         result.reorder_forced = static_cast<std::uint64_t>(meta.integer(10));
         result.late_delivered = static_cast<std::uint64_t>(meta.integer(11));
     }
+    if (version == schema_version) {
+        sqlite::Query meta(db, "SELECT osMajor,osMinor,osBuild,processors,bootTime,startTime FROM trace WHERE id=1");
+        if (!meta.next()) throw std::runtime_error("Missing trace system metadata");
+        result.os_major = static_cast<std::uint32_t>(meta.integer(0));
+        result.os_minor = static_cast<std::uint32_t>(meta.integer(1));
+        result.os_build = static_cast<std::uint32_t>(meta.integer(2));
+        result.logical_processors = static_cast<std::uint32_t>(meta.integer(3));
+        result.boot_filetime = meta.integer(4);
+        result.start_filetime = meta.integer(5);
+    }
+    if (progress) *progress = result;
     sqlite::Query chunks(db, "SELECT count,raw,payload FROM chunks WHERE first<=? AND last>=? ORDER BY id");
     chunks.bind_real(1, to);
     chunks.bind_real(2, from);

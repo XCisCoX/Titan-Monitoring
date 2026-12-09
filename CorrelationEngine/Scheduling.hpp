@@ -1,5 +1,6 @@
 #pragma once
 #include "Collector/Trace.hpp"
+#include "CorrelationEngine/ModuleTracker.hpp"
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -25,6 +26,7 @@ struct Observation {
     std::string module;
     std::uint64_t module_size{}, module_rva{};
     std::uint32_t module_stamp{};
+    bool kernel_module{};
     bool gap{};
 };
 
@@ -33,6 +35,7 @@ public:
     Observation consume(const Event&);
     [[nodiscard]] std::uint64_t gaps() const noexcept { return gaps_; }
     [[nodiscard]] std::uint32_t process_for_thread(std::uint32_t, std::int64_t) const noexcept;
+    [[nodiscard]] const ModuleTracker& kernel_images() const noexcept { return kernel_images_; }
 
 private:
     struct Thread {
@@ -53,6 +56,7 @@ private:
     std::unordered_map<std::uint32_t, Thread> threads_;
     std::unordered_map<std::uint32_t, Running> running_;
     std::unordered_map<std::uint32_t, std::map<std::uint64_t, Module>> modules_;
+    ModuleTracker kernel_images_;
     struct GuidLess {
         bool operator()(const GUID& left, const GUID& right) const noexcept;
     };

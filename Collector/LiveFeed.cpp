@@ -1,4 +1,5 @@
 #include "Collector/LiveFeed.hpp"
+#include "Collector/ETW/Decode.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -19,6 +20,7 @@ struct WireEvent {
 };
 static_assert(sizeof(WireEvent) == 144);
 constexpr auto max_batch_bytes = batch_limit * (sizeof(WireEvent) + 2 * text_limit);
+constexpr std::uint32_t kernel_attribution_flag = 1u << 31;
 
 template<class T>
 void append(std::vector<unsigned char>& output, const T& value) {
@@ -102,12 +104,15 @@ void encode(std::vector<unsigned char>& output, const Event& event) {
     wire.sequence = event.source_sequence;
     wire.status = event.source_status;
     wire.flags = event.source_flags;
+    if (event.attributed_kernel && (event.kind == Kind::sample || event.kind == Kind::dpc || event.kind == Kind::isr))
+        wire.flags |= kernel_attribution_flag;
     wire.group = event.cpu_group;
     wire.number = event.cpu_number;
     wire.event_id = event.id;
     wire.name_bytes = static_cast<std::uint16_t>(text_bytes(event.name));
     wire.module_bytes = static_cast<std::uint16_t>(text_bytes(event.attributed_module));
-    wire.kind = static_cast<unsigned char>(event.kind);
+    // Revision 2 peers can retain a profile interval as an unknown PerfInfo record.
+    wire.kind = static_cast<unsigned char>(event.kind == Kind::profile_interval ? Kind::unknown : event.kind);
     wire.opcode = event.opcode;
     wire.version = event.version;
     wire.wait = event.wait_reason;
@@ -158,6 +163,10 @@ bool decode(std::span<const unsigned char>& buffer, Event& event) {
     event.cpu_number = wire.number;
     event.id = wire.event_id;
     event.kind = static_cast<Kind>(wire.kind);
+    if (event.kind == Kind::sample || event.kind == Kind::dpc || event.kind == Kind::isr) {
+        event.attributed_kernel = (event.source_flags & kernel_attribution_flag) != 0;
+        event.source_flags &= ~kernel_attribution_flag;
+    }
     event.opcode = wire.opcode;
     event.version = wire.version;
     event.wait_reason = wire.wait;
@@ -167,6 +176,9 @@ bool decode(std::span<const unsigned char>& buffer, Event& event) {
     event.has_duration = (wire.info & 4) != 0;
     event.provider = wire.provider;
     event.activity = wire.activity;
+    if (event.kind == Kind::unknown && event.provider == performance_provider && event.version == 2 &&
+        event.opcode >= 72 && event.opcode <= 74 && event.has_value)
+        event.kind = Kind::profile_interval;
     event.attributed_module_size = wire.module_size;
     event.attributed_module_rva = wire.module_rva;
     event.attributed_module_stamp = wire.module_stamp;

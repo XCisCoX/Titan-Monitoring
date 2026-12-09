@@ -26,6 +26,7 @@ typedef int32_t TITAN_INT32;
 #define TITAN_IOCTL_QUERY TITAN_DRIVER_CTL(0x800u)
 #define TITAN_IOCTL_CONFIGURE TITAN_DRIVER_CTL(0x801u)
 #define TITAN_IOCTL_READ TITAN_DRIVER_CTL(0x802u)
+#define TITAN_IOCTL_TIMING TITAN_DRIVER_CTL(0x803u)
 
 enum {
     TITAN_MASK_PROCESS = 1u << 0u,
@@ -87,6 +88,15 @@ typedef struct TITAN_DRIVER_BATCH {
     TITAN_UINT64 epoch;
     TITAN_UINT64 qpc_now;
 } TITAN_DRIVER_BATCH;
+
+typedef struct TITAN_DRIVER_TIMING {
+    TITAN_UINT32 version;
+    TITAN_UINT32 size;
+    TITAN_UINT64 qpc_frequency;
+    TITAN_UINT64 entry_qpc;
+    TITAN_UINT64 ready_qpc;
+    TITAN_UINT64 lifecycle_buffer_bytes;
+} TITAN_DRIVER_TIMING;
 
 typedef struct TITAN_DRIVER_EVENT {
     TITAN_UINT64 qpc;

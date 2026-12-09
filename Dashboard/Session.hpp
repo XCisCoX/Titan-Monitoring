@@ -3,6 +3,7 @@
 #include "Collector/Trace.hpp"
 #include "Dashboard/DiskRates.hpp"
 #include "CorrelationEngine/Scheduling.hpp"
+#include "CorrelationEngine/DriverProfiler.hpp"
 
 #include <array>
 #include <atomic>
@@ -51,12 +52,6 @@ struct ProcessDiskPoint {
     bool write{};
 };
 
-struct DriverUsage {
-    std::string path;
-    std::uint64_t samples{};
-    double dpc_seconds{}, isr_seconds{};
-};
-
 struct Snapshot {
     std::vector<Row> rows;
     std::vector<Bucket> buckets;
@@ -64,10 +59,7 @@ struct Snapshot {
     std::vector<ProcessDiskPoint> process_disks;
     double process_disk_retained_from{};
     std::vector<DiskRate> disks;
-    std::vector<DriverUsage> drivers;
-    std::uint64_t samples_in_driver_window{};
-    double driver_window_seconds{};
-    bool interrupt_coverage{};
+    DriverReport driver_profile;
     double network_retained_from{};
     std::array<std::uint64_t, track_count> counts{};
     TraceStats trace{};
@@ -90,12 +82,14 @@ public:
     explicit Session(TraceOptions options, std::wstring archive = {});
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
     void stop() noexcept;
+    void set_refresh_interval(unsigned milliseconds) noexcept { refresh_ms_.store(milliseconds); }
 
 private:
     void run(const TraceOptions& options, const std::wstring& archive, std::stop_token stop,
              const std::shared_ptr<Snapshot>& failure) noexcept;
 
     std::atomic<std::shared_ptr<const Snapshot>> snapshot_;
+    std::atomic_uint refresh_ms_{500};
     std::jthread worker_;
 };
 

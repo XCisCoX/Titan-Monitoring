@@ -61,6 +61,50 @@ TcpPacketView tcp_view(const PacketFileFrame& frame) {
     return {frame.bytes, frame.number, frame.link_type, (frame.section << 32) | frame.interface_id};
 }
 
+PacketDecodeResult decode_stream(TcpReassembly stream, Bytes external, Bytes embedded, bool capture_limited,
+                                std::stop_token stop) {
+    if (stop.stop_requested()) return {PacketDecodeStatus::cancelled, {}, {}};
+    if (stream.status != TcpReassemblyStatus::ready || !stream.selected_payload)
+        return {PacketDecodeStatus::unavailable, {},
+            "The selected packet has no contiguous TCP payload available for TLS decryption."};
+
+    const auto& selected = *stream.selected_payload;
+    const std::array<Bytes, 2> bytes{stream.directions[0].bytes, stream.directions[1].bytes};
+    auto tls = decode_tls_records(bytes, static_cast<unsigned>(selected.direction), selected.begin, selected.end,
+                                  external, embedded, stop);
+    if (stop.stop_requested()) return {PacketDecodeStatus::cancelled, {}, {}};
+    PacketDecodeResult result{PacketDecodeStatus::success, std::move(tls.text), std::move(tls.diagnostic),
+                              tls.truncated, tls.authenticated_records, tls.application_bytes};
+    if (stream.generation_ambiguous) {
+        if (!result.diagnostic.empty()) result.diagnostic += "\n";
+        result.diagnostic += "The TCP handshake is incomplete. Connection boundaries are inferred.";
+    }
+    if (capture_limited || std::ranges::any_of(stream.directions, [](const auto& direction) {
+            return direction.gap || direction.conflicting_overlap || direction.limit_reached;
+        })) {
+        if (!result.diagnostic.empty()) result.diagnostic += "\n";
+        result.diagnostic += "Only complete records from the available TCP prefix were decoded.";
+    }
+    return result;
+}
+
+}
+
+PacketDecodeResult decode_live_packet(TcpTransportView selected, std::span<const TcpTransportView> packets,
+                                      const std::filesystem::path& key_log, bool capture_limited,
+                                      std::stop_token stop) {
+    if (stop.stop_requested()) return {PacketDecodeStatus::cancelled, {}, {}};
+    TcpReassembler reassembler(selected);
+    if (!reassembler.ready())
+        return {PacketDecodeStatus::unavailable, {}, "The selected observation is missing a usable TCP header."};
+    SensitiveBuffer keys;
+    if (key_log.empty() || !read_key_log(key_log, keys))
+        return {PacketDecodeStatus::invalid_input, {}, "Choose a readable local TLS key log of 4 MiB or less."};
+    for (const auto& packet : packets) {
+        if (stop.stop_requested()) return {PacketDecodeStatus::cancelled, {}, {}};
+        if (!reassembler.consume(packet)) break;
+    }
+    return decode_stream(reassembler.finish(), keys.bytes, {}, capture_limited, stop);
 }
 
 PacketDecodeResult decode_packet(const std::filesystem::path& capture, std::uint32_t frame,
@@ -120,35 +164,14 @@ PacketDecodeResult decode_packet(const std::filesystem::path& capture, std::uint
         embedded.bytes.push_back('\n');
     }, stop);
     if (stop.stop_requested()) return {PacketDecodeStatus::cancelled, {}, {}};
-    auto stream = reassembler.finish();
-    if (stream.status != TcpReassemblyStatus::ready || !stream.selected_payload) {
-        result.text = std::move(raw);
-        result.diagnostic = "The selected frame has no contiguous TCP payload available for TLS decryption.";
-        return result;
-    }
-    const auto& selected = *stream.selected_payload;
-    const std::array<Bytes, 2> bytes{stream.directions[0].bytes, stream.directions[1].bytes};
-    auto tls = decode_tls_records(bytes, static_cast<unsigned>(selected.direction), selected.begin, selected.end,
-                                  external.bytes, embedded.bytes, stop);
-    if (stop.stop_requested()) return {PacketDecodeStatus::cancelled, {}, {}};
-    result.text = std::move(tls.text);
+    result = decode_stream(reassembler.finish(), external.bytes, embedded.bytes,
+                           reassembly_scan != PacketReadStatus::success || keys_limited, stop);
+    if (result.status == PacketDecodeStatus::cancelled) return result;
+    // The raw offline frame remains available even when it contains no TLS payload.
+    result.status = PacketDecodeStatus::success;
     if (!result.text.empty()) result.text += "\nCaptured frame bytes\n";
     result.text += raw;
-    result.diagnostic = std::move(tls.diagnostic);
-    result.authenticated_records = tls.authenticated_records;
-    result.application_bytes = tls.application_bytes;
-    result.truncated |= tls.truncated;
-    if (stream.generation_ambiguous) {
-        if (!result.diagnostic.empty()) result.diagnostic += "\n";
-        result.diagnostic += "The TCP handshake is incomplete. Connection boundaries are inferred.";
-    }
-    if (reassembly_scan != PacketReadStatus::success || keys_limited ||
-        std::ranges::any_of(stream.directions, [](const auto& direction) {
-            return direction.gap || direction.conflicting_overlap || direction.limit_reached;
-        })) {
-        if (!result.diagnostic.empty()) result.diagnostic += "\n";
-        result.diagnostic += "Only complete records from the available TCP prefix were decoded.";
-    }
+    result.truncated |= original.size() > raw_limit;
     return result;
 }
 

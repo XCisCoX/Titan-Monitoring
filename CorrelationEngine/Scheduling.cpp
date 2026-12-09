@@ -18,6 +18,7 @@ std::uint32_t Correlation::process_for_thread(std::uint32_t tid, std::int64_t ra
 
 Observation Correlation::consume(const Event& event) {
     Observation result;
+    kernel_images_.consume(event);
     const auto erase_modules = [&](std::uint32_t pid) {
         if (const auto owner = modules_.find(pid); owner != modules_.end()) {
             active_modules_ -= owner->second.size();
@@ -94,7 +95,7 @@ Observation Correlation::consume(const Event& event) {
         break;
     }
     case Kind::image_load:
-        if (event.pid != unknown_id && event.has_value && event.value) {
+        if (event.pid != 0 && event.pid != unknown_id && event.has_value && event.value) {
             auto& images = modules_[event.pid];
             const auto prior = images.find(event.address);
             if (prior == images.end()) {
@@ -106,7 +107,7 @@ Observation Correlation::consume(const Event& event) {
         }
         break;
     case Kind::image_unload:
-        if (auto owner = modules_.find(event.pid); owner != modules_.end()) {
+        if (auto owner = modules_.find(event.pid); event.pid != 0 && owner != modules_.end()) {
             const auto module = owner->second.find(event.address);
             if (module != owner->second.end() && event.seconds >= module->second.loaded) {
                 owner->second.erase(module);
@@ -117,12 +118,15 @@ Observation Correlation::consume(const Event& event) {
         break;
     case Kind::sample:
     case Kind::dpc:
-    case Kind::isr: {
+    case Kind::isr:
+    case Kind::pmc_sample:
+    case Kind::irp_call: {
         if (!event.attributed_module.empty()) {
             result.module = event.attributed_module;
             result.module_size = event.attributed_module_size;
             result.module_rva = event.attributed_module_rva;
             result.module_stamp = event.attributed_module_stamp;
+            result.kernel_module = event.attributed_kernel;
             break;
         }
         if (!event.address) break;
@@ -140,7 +144,17 @@ Observation Correlation::consume(const Event& event) {
             result.module_rva = event.address - it->first;
             return true;
         };
-        if (find_module(0) || event.kind != Kind::sample) break;
+        const auto timestamp = (event.kind == Kind::dpc || event.kind == Kind::isr) && event.has_duration
+            ? event.related_raw : event.raw;
+        if (auto kernel = kernel_images_.resolve(event.address, timestamp)) {
+            result.module = kernel->image->path;
+            result.module_size = kernel->image->size;
+            result.module_rva = kernel->rva;
+            result.module_stamp = kernel->image->stamp;
+            result.kernel_module = true;
+            break;
+        }
+        if (event.kind != Kind::sample) break;
         if (auto thread = threads_.find(event.tid); thread != threads_.end() &&
             thread->second.process.id != unknown_id && event.raw >= thread->second.identity.start)
             find_module(thread->second.process.id);

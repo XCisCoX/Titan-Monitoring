@@ -112,6 +112,8 @@ public:
     Impl() : worker_([this](std::stop_token stop) { serve(stop); }) {}
 
     void publish(const Event& event, const TraceStats& stats) {
+        if (event.kind == Kind::pool_allocate || event.kind == Kind::pool_free ||
+            event.kind == Kind::irp_call || event.kind == Kind::irp_return || event.kind == Kind::pmc_sample) return;
         auto observation = correlation_.consume(event);
         const auto process_path = executable_path(event, stats.clock_frequency);
         const bool lifetime = event.kind >= Kind::process_start && event.kind <= Kind::image_unload;
@@ -135,6 +137,7 @@ public:
         shared.address = 0;
         if (!process_path.empty()) shared.name = utf8(process_path);
         shared.attributed_module = std::move(observation.module);
+        shared.attributed_kernel = observation.kernel_module;
         if (observation.module_size <= UINT32_MAX && observation.module_rva < observation.module_size) {
             shared.attributed_module_size = static_cast<std::uint32_t>(observation.module_size);
             shared.attributed_module_rva = static_cast<std::uint32_t>(observation.module_rva);
@@ -167,6 +170,8 @@ private:
             break;
         case Kind::image_load: {
             if (event.pid != 0) break;
+            const auto* image = correlation_.kernel_images().at_base(event.address);
+            if (!image || (!event.rundown && image->first_raw != event.raw)) break;
             const auto key = std::pair{event.pid, event.address};
             auto at = images_.find(key);
             if (at == images_.end() && images_.size() == 16384) break;
@@ -176,7 +181,7 @@ private:
             break;
         }
         case Kind::image_unload: {
-            if (event.pid != 0) break;
+            if (event.pid != 0 || event.rundown || correlation_.kernel_images().at_base(event.address)) break;
             const auto at = images_.find({event.pid, event.address});
             if (at != images_.end()) {
                 shared.address_opaque = true;

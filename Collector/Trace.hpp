@@ -12,10 +12,15 @@ constexpr std::uint32_t unknown_id = UINT32_MAX;
 enum class Kind {
     unknown, process_start, process_end, thread_start, thread_end, image_load, image_unload,
     context_switch, thread_ready, sample, disk_read, disk_write, file, registry, network,
-    page_fault, virtual_memory, dpc, isr, custom, stack, loss, driver
+    page_fault, virtual_memory, dpc, isr, custom, stack, loss, driver,
+    profile_interval, pool_allocate, pool_free, irp_call, irp_return, pmc_sample
 };
 
 struct Event {
+    // Pool: address is the allocation key, value bytes, peer tag, source_flags pool type.
+    // IRP: address is the routine on call, source_sequence the IRP key, value the
+    // dispatch match ID, id the major function, and source_flags the minor function.
+    // Profile interval: value is the time-source interval in 100 ns units, peer CPU count.
     Kind kind{};
     std::int64_t raw{};
     double seconds{};
@@ -30,7 +35,7 @@ struct Event {
     std::uint16_t cpu_group{}, cpu_number{};
     std::uint8_t opcode{}, version{}, wait_reason{}, thread_state{};
     std::uint16_t id{};
-    bool rundown{}, has_value{}, has_duration{}, address_opaque{};
+    bool rundown{}, has_value{}, has_duration{}, address_opaque{}, attributed_kernel{};
     double duration_seconds{};
     GUID provider{}, activity{};
     std::string name, attributed_module;
@@ -39,12 +44,19 @@ struct Event {
 
 struct TraceOptions {
     std::wstring input, recording;
-    enum class Mode { lightweight, balanced, deep };
+    enum class Mode { lightweight, balanced, deep, custom };
     Mode mode = Mode::lightweight;
     bool system = true;
     bool service_feed = false;
     bool stack_sampling = false;
     bool interrupt_timing = false;
+    bool pool_tracing = false;
+    bool driver_io = false;
+    struct CustomCollectors {
+        bool cpu{true}, scheduler{true}, disk{true}, files{true}, network{true}, interrupts{true};
+        bool registry{}, virtual_memory{};
+    } custom;
+    unsigned buffer_kb{64}, min_buffers{8}, max_buffers{256};
     bool circular = false;
     unsigned max_recording_mb = 256;
     unsigned reorder_ms{};
@@ -61,6 +73,8 @@ struct TraceStats {
     std::uint64_t retention_evicted{};
     std::uint64_t reorder_forced{}, late_delivered{};
     std::uint64_t live_delivery_lost{};
+    std::uint32_t os_major{}, os_minor{}, os_build{}, logical_processors{};
+    std::int64_t boot_filetime{}, start_filetime{};
 };
 
 const char* kind_name(Kind) noexcept;

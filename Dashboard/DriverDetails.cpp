@@ -1,9 +1,12 @@
 #include "Dashboard/DriverDetails.hpp"
+#include "Dashboard/DriverProfileView.hpp"
 #include "Dashboard/Native.hpp"
 #include "Dashboard/Session.hpp"
+
 #include "Shared/Utf.hpp"
 
 #include <imgui.h>
+
 #include <psapi.h>
 
 #include <algorithm>
@@ -11,18 +14,16 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <cstdio>
 
 namespace titan::dashboard {
 namespace {
-
-constexpr std::size_t evidence_limit = 2048;
-constexpr std::size_t event_limit = 64;
-constexpr std::size_t hotspot_limit = 10;
 
 struct ScHandle {
     SC_HANDLE value;
@@ -54,7 +55,7 @@ std::wstring wide(std::string_view text) {
     return result;
 }
 
-std::wstring canonical_image(std::wstring path) {
+std::wstring driver_image_path(std::wstring path) {
     if (path.size() > 2 && path.front() == L'"' && path.back() == L'"')
         path = path.substr(1, path.size() - 2);
     if (path.find(L'"') != std::wstring::npos || path.empty()) return {};
@@ -63,13 +64,20 @@ std::wstring canonical_image(std::wstring path) {
     constexpr std::wstring_view system_root_variable = LR"(%SystemRoot%\)";
     const auto root_size = path_prefix(path, system_root) ? system_root.size() :
         (path_prefix(path, system_root_variable) ? system_root_variable.size() : 0);
-    if (root_size) {
+    const bool relative = path_prefix(path, LR"(System32\)");
+    if (root_size || relative) {
         std::array<wchar_t, MAX_PATH> windows{};
         const auto count = GetSystemWindowsDirectoryW(windows.data(), static_cast<UINT>(windows.size()));
         if (!count || count >= windows.size()) return {};
-        path.replace(0, root_size - 1, windows.data(), count);
+        if (relative) path.insert(0, 1, L'\\');
+        path.replace(0, relative ? 0 : root_size - 1, windows.data(), count);
     }
     if (path_prefix(path, LR"(\??\)")) path.erase(0, 4);
+    return path;
+}
+
+std::wstring canonical_image(std::wstring path) {
+    path = driver_image_path(std::move(path));
     if (path.size() < 4 || !same_path(std::wstring_view(path).substr(path.size() - 4), L".sys"))
         return {};
     if (path_prefix(path, LR"(\Device\HarddiskVolume)")) {
@@ -196,7 +204,7 @@ DriverControlResult validate_and_control(const std::string& path, const std::wst
 
 class DriverControlUi {
 public:
-    void draw(const std::string& image, bool allowed) {
+    void draw(const std::string& image, bool allowed, bool check_unload) {
         if (operation_.valid() && operation_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try {
                 result_ = operation_.get();
@@ -212,7 +220,7 @@ public:
             return;
         }
         ImGui::BeginDisabled(operation_.valid());
-        if (ImGui::Button("Check unload availability")) {
+        if ((ImGui::Button("Check unload availability") || check_unload) && !operation_.valid()) {
             selected_ = image;
             result_ = {};
             start({});
@@ -257,158 +265,71 @@ private:
     std::string selected_;
 };
 
-struct Hotspot {
-    std::uint32_t image_stamp;
-    std::uint64_t relative_address;
-    std::uint64_t count;
-};
+}
 
-struct Evidence {
-    std::vector<Hotspot> hotspots;
-    std::array<const Row*, event_limit> events{};
-    std::size_t event_count{};
-    std::uint64_t samples{};
-    std::uint64_t samples_with_offsets{};
-};
-
-Evidence examine_retained_rows(const Snapshot& snapshot, const DriverUsage& driver) {
-    Evidence result;
-    std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t> counts;
-    const double window_end = std::floor(snapshot.last);
-    const double window_start = window_end - snapshot.driver_window_seconds;
-    const auto inspected = std::min(evidence_limit, snapshot.rows.size());
-    for (std::size_t index = 0; index < inspected; ++index) {
-        const auto& row = snapshot.rows[snapshot.rows.size() - index - 1];
-        const auto& event = row.event;
-        const bool lifecycle = (event.kind == Kind::image_load || event.kind == Kind::image_unload) &&
-            event.pid == 0 && !row.detail_truncated && event.name == driver.path;
-        const auto& observation = row.observation;
-        if (!lifecycle && observation.module != driver.path) {
-            continue;
-        }
-        if (result.event_count < result.events.size()) {
-            result.events[result.event_count++] = &row;
-        }
-        if (event.kind == Kind::sample && event.seconds >= window_start && event.seconds < window_end) {
-            ++result.samples;
-            if (observation.module_size && observation.module_rva < observation.module_size) {
-                ++counts[{observation.module_stamp, observation.module_rva}];
-                ++result.samples_with_offsets;
+std::vector<DriverUsage> running_driver_services() {
+    ScHandle manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)};
+    if (!manager.value) return {};
+    std::vector<BYTE> services(256 * 1024);
+    std::vector<BYTE> config_bytes(8192);
+    std::map<std::wstring, DriverUsage> paths;
+    DWORD resume{};
+    do {
+        DWORD needed{}, count{};
+        const auto previous_resume = resume;
+        if (!EnumServicesStatusExW(manager.value, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_ACTIVE,
+                services.data(), static_cast<DWORD>(services.size()), &needed, &count, &resume, nullptr) &&
+            (GetLastError() != ERROR_MORE_DATA || !count || resume == previous_resume)) return {};
+        const auto* entries = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(services.data());
+        for (DWORD i = 0; i < count; ++i) {
+            const auto& entry = entries[i];
+            if (entry.ServiceStatusProcess.dwCurrentState != SERVICE_RUNNING) continue;
+            ScHandle service{OpenServiceW(manager.value, entry.lpServiceName, SERVICE_QUERY_CONFIG)};
+            if (!service.value) continue;
+            auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(config_bytes.data());
+            if (!QueryServiceConfigW(service.value, config, static_cast<DWORD>(config_bytes.size()), &needed) ||
+                !config->lpBinaryPathName) continue;
+            auto path = driver_image_path(config->lpBinaryPathName);
+            if (path.empty()) continue;
+            auto& item = paths[path];
+            item.path = utf8(path);
+            if (!item.service_name.empty()) item.service_name += ", ";
+            item.service_name += utf8(entry.lpServiceName);
+            item.service_display = utf8(entry.lpDisplayName);
+            item.service_type = config->dwServiceType;
+            item.start_type = config->dwStartType;
+            if (config->lpDependencies) {
+                for (auto dependency = config->lpDependencies; *dependency;
+                     dependency += std::char_traits<wchar_t>::length(dependency) + 1) {
+                    if (!item.service_dependencies.empty()) item.service_dependencies += ", ";
+                    item.service_dependencies += utf8(dependency);
+                }
             }
         }
-    }
-    result.hotspots.reserve(counts.size());
-    for (const auto& [location, count] : counts) {
-        result.hotspots.push_back({location.first, location.second, count});
-    }
-    std::ranges::sort(result.hotspots, [](const Hotspot& left, const Hotspot& right) {
-        if (left.count != right.count) return left.count > right.count;
-        if (left.image_stamp != right.image_stamp) return left.image_stamp < right.image_stamp;
-        return left.relative_address < right.relative_address;
-    });
-    if (result.hotspots.size() > hotspot_limit) result.hotspots.resize(hotspot_limit);
-    return result;
+    } while (resume);
+
+    std::vector<DriverUsage> drivers;
+    drivers.reserve(paths.size());
+    for (auto& [path, driver] : paths) drivers.push_back(std::move(driver));
+    return drivers;
 }
 
-void show_hotspots(const Evidence& evidence) {
-    ImGui::SeparatorText("CPU sample hotspots");
-    if (evidence.hotspots.empty()) {
-        ImGui::TextDisabled(evidence.samples ? "Image-relative addresses are unavailable for these samples."
-                                            : "No retained samples in the usage window.");
-        return;
-    }
-    ImGui::TextDisabled("%llu samples with image offsets out of %llu inspected driver samples",
-        static_cast<unsigned long long>(evidence.samples_with_offsets),
-        static_cast<unsigned long long>(evidence.samples));
-    if (ImGui::BeginTable("sample-hotspots", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Image offset");
-        ImGui::TableSetupColumn("PE stamp");
-        ImGui::TableSetupColumn("Samples");
-        ImGui::TableHeadersRow();
-        for (const auto& hotspot : evidence.hotspots) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::Text("0x%llX", static_cast<unsigned long long>(hotspot.relative_address));
-            ImGui::TableNextColumn();
-            if (hotspot.image_stamp) ImGui::Text("%08X", hotspot.image_stamp);
-            else ImGui::TextDisabled("Unavailable");
-            ImGui::TableNextColumn();
-            ImGui::Text("%llu", static_cast<unsigned long long>(hotspot.count));
-        }
-        ImGui::EndTable();
-    }
-}
-
-void show_recent_events(const Evidence& evidence, std::size_t retained) {
-    ImGui::SeparatorText("Recent attributable events");
-    ImGui::TextDisabled("Showing up to %zu matches from %zu retained records", event_limit, retained);
-    if (!evidence.event_count) {
-        ImGui::TextDisabled("No matching events in the inspected records.");
-        return;
-    }
-    const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY;
-    if (ImGui::BeginTable("driver-evidence", 5, flags, ImVec2(-1, 200))) {
-        ImGui::TableSetupColumn("Event #", 0, 0.8f);
-        ImGui::TableSetupColumn("Time (s)", 0, 1.1f);
-        ImGui::TableSetupColumn("Activity", 0, 1.45f);
-        ImGui::TableSetupColumn("CPU", 0, 0.6f);
-        ImGui::TableSetupColumn("Duration", 0, 1.0f);
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableHeadersRow();
-        for (std::size_t index = 0; index < evidence.event_count; ++index) {
-            const auto& row = *evidence.events[index];
-            const auto& event = row.event;
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::Text("%llu", static_cast<unsigned long long>(row.id));
-            ImGui::TableNextColumn();
-            ImGui::Text("%.6f", event.seconds);
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(kind_name(event.kind));
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", record_quality(event));
-            ImGui::TableNextColumn();
-            if (event.cpu != unknown_id) ImGui::Text("%u", event.cpu);
-            else ImGui::TextDisabled("-");
-            ImGui::TableNextColumn();
-            if (event.has_duration) ImGui::Text("%.2f us", event.duration_seconds * 1e6);
-            else ImGui::TextDisabled("-");
-        }
-        ImGui::EndTable();
-    }
-}
-
-}
-
-void draw_driver_details(const Snapshot& snapshot, const DriverUsage& driver, bool dark, bool allow_actions) {
+void draw_driver_details(const Snapshot& snapshot, const DriverUsage& driver, bool dark, bool allow_actions,
+                         bool check_unload) {
     const ImVec4 accent = dark ? ImVec4{.54f, .72f, .98f, 1.f} : ImVec4{.21f, .36f, .65f, 1.f};
     ImGui::PushID(driver.path.c_str());
     const auto basename = driver.path.find_last_of("/\\");
     ImGui::TextColored(accent, "%s", driver.path.c_str() + (basename == std::string::npos ? 0 : basename + 1));
     ImGui::TextWrapped("%s", driver.path.c_str());
-    if (snapshot.samples_in_driver_window) {
-        const double share = 100. * static_cast<double>(driver.samples) /
-            static_cast<double>(snapshot.samples_in_driver_window);
-        ImGui::Text("Sampled CPU share %.2f%% · %llu samples · %.0f s",
-            share, static_cast<unsigned long long>(driver.samples), snapshot.driver_window_seconds);
-    } else {
-        ImGui::TextDisabled("Sampled CPU share unavailable");
-    }
-    if (snapshot.driver_window_seconds > 0. && snapshot.interrupt_coverage) {
-        if (driver.dpc_seconds > 0.) ImGui::Text("Attributed DPC %.3f ms", driver.dpc_seconds * 1000.);
-        else ImGui::TextDisabled("No attributed DPC duration in the usage window");
-        if (driver.isr_seconds > 0.) ImGui::Text("Attributed ISR %.3f ms", driver.isr_seconds * 1000.);
-        else ImGui::TextDisabled("No attributed ISR duration in the usage window");
-    } else {
-        ImGui::TextDisabled("DPC and ISR durations unavailable");
-    }
-    if (snapshot.trace.events_lost || snapshot.trace.buffers_lost || snapshot.trace.live_delivery_lost)
-        ImGui::TextDisabled("Capture reported loss. The available measurements are partial.");
-
     static DriverControlUi control;
-    control.draw(driver.path, allow_actions);
-    const auto evidence = examine_retained_rows(snapshot, driver);
-    show_hotspots(evidence);
-    show_recent_events(evidence, std::min(evidence_limit, snapshot.rows.size()));
+    control.draw(driver.path, allow_actions, check_unload);
+    auto local = driver_image_path(wide(driver.path));
+    if (path_prefix(local, LR"(\Device\HarddiskVolume)") && local.find(L':') == std::wstring::npos)
+        local.insert(0, LR"(\\?\GLOBALROOT)");
+    else if (local.size() < 3 || local[1] != L':' || local[2] != L'\\' ||
+        local.find(L':', 2) != std::wstring::npos)
+        local.clear();
+    draw_driver_profile(snapshot, driver, local);
     ImGui::PopID();
 }
 

@@ -17,6 +17,13 @@ struct TcpPacketView {
     std::optional<std::uint64_t> interface_identity;
 };
 
+struct TcpTransportView {
+    std::span<const std::uint8_t> bytes;
+    std::uint32_t frame{}, indicated{};
+    std::uint16_t ip_version{}, source_port{}, destination_port{};
+    std::array<std::uint8_t, 16> source{}, destination{};
+};
+
 struct TcpFrameSpan {
     std::size_t begin{};
     std::size_t end{};
@@ -59,6 +66,7 @@ struct TcpReassembly {
 class TcpReassembler {
 public:
     explicit TcpReassembler(TcpPacketView selected);
+    explicit TcpReassembler(TcpTransportView selected);
     ~TcpReassembler();
     TcpReassembler(const TcpReassembler&) = delete;
     TcpReassembler& operator=(const TcpReassembler&) = delete;
@@ -66,6 +74,7 @@ public:
     [[nodiscard]] bool ready() const noexcept;
     // Returns false after the next connection generation or inconsistent input.
     bool consume(TcpPacketView packet);
+    bool consume(TcpTransportView packet);
     [[nodiscard]] TcpReassembly finish();
 
 private:

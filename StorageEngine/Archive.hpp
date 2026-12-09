@@ -22,6 +22,6 @@ private:
 
 TraceStats replay_archive(const std::wstring&, const std::function<void(const Event&)>&,
                          std::stop_token, double from = -std::numeric_limits<double>::infinity(),
-                         double to = std::numeric_limits<double>::infinity());
+                         double to = std::numeric_limits<double>::infinity(), TraceStats* progress = nullptr);
 }
 

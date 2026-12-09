@@ -1,4 +1,5 @@
 #include "Dashboard/Performance.hpp"
+#include "Dashboard/NetworkActivity.hpp"
 #include "Dashboard/ProcessActions.hpp"
 #include "Dashboard/ExecutionActions.hpp"
 #include "Dashboard/Native.hpp"
@@ -10,10 +11,14 @@
 #include <iphlpapi.h>
 #include <pdh.h>
 #include <psapi.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
+#include <wbemidl.h>
+#include <wrl/client.h>
 
 #include "Shared/Utf.hpp"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <implot.h>
 #include <algorithm>
 #include <array>
@@ -23,6 +28,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -40,21 +46,65 @@ constexpr double missing = std::numeric_limits<double>::quiet_NaN();
 constexpr double mib = 1024.0 * 1024.0, gib = 1024.0 * mib;
 constexpr unsigned history_limit = 61;
 constexpr std::size_t watch_limit = 12;
+constexpr int network_column = 7;
 
 struct Metric {
     double primary{missing}, secondary{missing};
 };
-struct App {
+struct ProcessReadings {
+    DWORD threads{};
+    double cpu{missing}, memory{missing}, io{missing}, rx{missing}, tx{missing};
+};
+struct App : ProcessReadings {
+    explicit App(const PROCESSENTRY32W& entry)
+        : name(utf8(entry.szExeFile)), pid(entry.th32ProcessID), parent_pid(entry.th32ParentProcessID) {
+        threads = entry.cntThreads;
+    }
+
     std::string name;
     std::wstring path;
-    DWORD pid{}, threads{};
-    double cpu{missing}, memory{missing}, io{missing};
+    DWORD pid{}, parent_pid{};
     std::uint64_t creation{};
     std::int64_t first_observed{};
+    const char* role{};
+    ProcessIdentity group_root;
     ProcessIdentity identity() const { return {pid, creation}; }
 };
+struct BrowserImage {
+    const char* image;
+    const char* name;
+};
+const BrowserImage* browser_image(const std::string& image) {
+    static constexpr BrowserImage images[] = {
+        {"msedge.exe", "Microsoft Edge"}, {"chrome.exe", "Google Chrome"}, {"brave.exe", "Brave"},
+        {"vivaldi.exe", "Vivaldi"}, {"opera.exe", "Opera"}, {"chromium.exe", "Chromium"},
+    };
+    const auto found = std::ranges::find_if(images, [&](const auto& entry) {
+        return _stricmp(image.c_str(), entry.image) == 0;
+    });
+    return found == std::end(images) ? nullptr : found;
+}
+
+bool same_installation(std::wstring_view parent, std::wstring_view child) {
+    if (parent.empty() || child.empty()) return false;
+    const auto equal = [](std::wstring_view first, std::wstring_view second) {
+        return first.size() == second.size() && CompareStringOrdinal(first.data(), static_cast<int>(first.size()),
+            second.data(), static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
+    };
+    if (equal(parent, child)) return true;
+    const auto directory = parent.substr(0, parent.find_last_of(L"\\/"));
+    if (directory.size() <= 3 || !equal(directory, child.substr(0, child.find_last_of(L"\\/")))) return false;
+    static const auto windows = [] {
+        wchar_t path[MAX_PATH]{};
+        const auto size = GetSystemWindowsDirectoryW(path, MAX_PATH);
+        return size && size < MAX_PATH ? std::wstring(path, size) : std::wstring{};
+    }();
+    return !windows.empty() && !equal(directory, windows) &&
+        !(directory.size() > windows.size() && directory[windows.size()] == L'\\' &&
+          equal(directory.substr(0, windows.size()), windows));
+}
 struct ProcessPoint {
-    double seconds, cpu, memory, io{missing}, disk{missing}, rx{missing}, tx{missing};
+    double seconds, cpu, memory, io{missing}, rx{missing}, tx{missing};
     double disk_read{missing}, disk_write{missing}, read_iops{missing}, write_iops{missing};
 };
 struct ThreadSample {
@@ -65,12 +115,17 @@ struct ThreadSample {
     double cpu{missing};
     bool cycles_known{};
 };
-struct WatchRequest {
+struct WatchTarget {
     ProcessIdentity identity;
+    bool group{};
+    bool operator==(const WatchTarget&) const = default;
+};
+struct WatchRequest {
+    WatchTarget target;
     std::int64_t start{};
 };
 struct ProcessHistory {
-    ProcessIdentity identity;
+    WatchTarget target;
     std::deque<ProcessPoint> points;
     bool visible{};
 };
@@ -89,12 +144,92 @@ struct PerformanceSnapshot {
     unsigned cores{};
     bool process_snapshot{};
 };
+
+struct ProcessGroup {
+    const App* root;
+    std::vector<const App*> members;
+    std::vector<const App*> visible_members;
+    ProcessReadings totals;
+};
+struct ProcessRow {
+    const ProcessGroup* group{};
+    const App* app{};
+};
+
+const char* process_label(const App& app) {
+    return app.role && *app.role ? app.role : app.name.c_str();
+}
+
+const char* group_label(const App& app) {
+    const auto* browser = browser_image(app.name);
+    if (browser) return browser->name;
+    return _stricmp(app.name.c_str(), "firefox.exe") == 0 ? "Mozilla Firefox" : app.name.c_str();
+}
+
+void identify_process_groups(std::vector<App>& apps) {
+    std::unordered_map<DWORD, const App*> processes;
+    processes.reserve(apps.size());
+    for (const auto& app : apps) processes.emplace(app.pid, &app);
+    for (auto& app : apps) {
+        const App* root = &app;
+        // A reused PID is newer than its predecessor's children.
+        for (auto parent = processes.find(root->parent_pid);
+             parent != processes.end() && parent->second->creation && parent->second->creation < root->creation &&
+                 same_installation(parent->second->path, root->path);
+             parent = processes.find(root->parent_pid))
+            root = parent->second;
+        app.group_root = root->identity();
+    }
+}
+
+void add_reading(double& total, double value) {
+    if (std::isfinite(value)) total = std::isfinite(total) ? total + value : value;
+}
+
+void add_readings(ProcessReadings& total, const ProcessReadings& row) {
+    total.threads += row.threads;
+    constexpr double ProcessReadings::* metrics[] = {&ProcessReadings::cpu, &ProcessReadings::memory,
+        &ProcessReadings::io, &ProcessReadings::rx, &ProcessReadings::tx};
+    for (const auto metric : metrics) add_reading(total.*metric, row.*metric);
+}
+
+double process_metric(const ProcessReadings& row, DWORD pid, int column) {
+    switch (column) {
+    case 2: return row.cpu;
+    case 3: return row.memory;
+    case 5: return static_cast<double>(row.threads);
+    case 6: return row.io;
+    case network_column: return row.rx + row.tx;
+    default: return static_cast<double>(pid);
+    }
+}
+
+bool process_less(const ProcessReadings& left, const App& left_app, const char* left_name,
+                  const ProcessReadings& right, const App& right_app, const char* right_name,
+                  int column, bool ascending) {
+    if (column == 1) {
+        const int cmp = _stricmp(left_name, right_name);
+        if (cmp != 0) return ascending ? cmp < 0 : cmp > 0;
+    } else {
+        const auto a = process_metric(left, left_app.pid, column), b = process_metric(right, right_app.pid, column);
+        if (std::isfinite(a) != std::isfinite(b)) return std::isfinite(a);
+        if (std::isfinite(a) && a != b) return ascending ? a < b : a > b;
+    }
+    return left_app.pid < right_app.pid;
+}
+
+std::string lower_process_text(std::string text) {
+    for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    return text;
+}
+
 struct Timing {
     std::uint64_t creation, time;
     std::uint64_t read{}, write{};
     bool io_known{};
     std::wstring path;
     std::int64_t first_observed{};
+    const char* role{};
 };
 struct Network {
     std::uint64_t incoming, outgoing;
@@ -187,7 +322,7 @@ bool process_activity(PerformanceSnapshot& snapshot, std::unordered_map<DWORD, T
     std::unordered_map<DWORD, Timing> next;
     do {
         if (entry.th32ProcessID == 0) continue;
-        App app{utf8(entry.szExeFile), {}, entry.th32ProcessID, entry.cntThreads};
+        App app(entry);
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, app.pid);
         if (process) {
             Release process_handle{process};
@@ -204,12 +339,14 @@ bool process_activity(PerformanceSnapshot& snapshot, std::unordered_map<DWORD, T
                 const auto old = prior.find(app.pid);
                 if (old != prior.end() && old->second.creation == current.creation) {
                     current.first_observed = old->second.first_observed;
+                    current.role = old->second.role;
                 } else {
                     LARGE_INTEGER now{};
                     QueryPerformanceCounter(&now);
                     current.first_observed = now.QuadPart;
                 }
                 app.first_observed = current.first_observed;
+                app.role = current.role;
                 if (old != prior.end() && old->second.creation == current.creation && !old->second.path.empty()) {
                     current.path = old->second.path;
                 } else {
@@ -243,6 +380,248 @@ bool process_activity(PerformanceSnapshot& snapshot, std::unordered_map<DWORD, T
     prior = std::move(next);
     return complete;
 }
+
+const char* chromium_role(const wchar_t* command) {
+    if (!command || !*command) return "";
+    int count{};
+    const auto arguments = CommandLineToArgvW(command, &count);
+    if (!arguments) return "";
+    struct Release { wchar_t** value; ~Release() { LocalFree(value); } } release{arguments};
+    std::wstring_view type, subtype;
+    for (int i = 1; i < count; ++i) {
+        const std::wstring_view argument(arguments[i]);
+        if (argument == L"--") break;
+        if (argument.starts_with(L"--type=")) type = argument.substr(7);
+        if (argument.starts_with(L"--utility-sub-type=")) subtype = argument.substr(19);
+    }
+    if (type.empty()) return "Browser";
+    if (type == L"renderer") return "Renderer";
+    if (type == L"gpu-process") return "GPU Process";
+    if (type == L"crashpad-handler") return "Crashpad";
+    if (type == L"utility") {
+        if (subtype == L"network.mojom.NetworkService") return "Utility: Network Service";
+        if (subtype == L"storage.mojom.StorageService") return "Utility: Storage Service";
+        if (subtype == L"audio.mojom.AudioService") return "Utility: Audio Service";
+        return "Utility Process";
+    }
+    return "";
+}
+
+struct BrowserRole {
+    ProcessIdentity identity;
+    const char* label;
+};
+
+struct WmiProperty {
+    VARIANT value{};
+    ~WmiProperty() { VariantClear(&value); }
+
+    std::wstring_view text() const {
+        return value.vt == VT_BSTR && value.bstrVal ?
+            std::wstring_view(value.bstrVal, SysStringLen(value.bstrVal)) : std::wstring_view{};
+    }
+};
+
+DWORD wmi_process_id(IWbemClassObject& record) {
+    WmiProperty pid;
+    if (FAILED(record.Get(L"ProcessId", 0, &pid.value, nullptr, nullptr))) return 0;
+    return pid.value.vt == VT_I4 ? static_cast<DWORD>(pid.value.lVal) :
+        pid.value.vt == VT_UI4 ? static_cast<DWORD>(pid.value.ulVal) : 0;
+}
+
+void query_process_rows(const std::wstring& query, const auto& consume) {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
+    struct ComScope { ~ComScope() { CoUninitialize(); } } com;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWbemLocator> locator;
+    if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                               IID_IWbemLocator, reinterpret_cast<void**>(locator.GetAddressOf())))) return;
+    struct WmiString {
+        BSTR value;
+        ~WmiString() { SysFreeString(value); }
+    };
+    const WmiString name_space{SysAllocString(L"ROOT\\CIMV2")}, language{SysAllocString(L"WQL")},
+        filter{SysAllocString(query.c_str())};
+    if (!name_space.value || !language.value || !filter.value) return;
+    ComPtr<IWbemServices> services;
+    if (FAILED(locator->ConnectServer(name_space.value, nullptr, nullptr, nullptr, WBEM_FLAG_CONNECT_USE_MAX_WAIT,
+                                     nullptr, nullptr, services.GetAddressOf())) ||
+        FAILED(CoSetProxyBlanket(services.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                                RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE))) return;
+    ComPtr<IEnumWbemClassObject> results;
+    if (FAILED(services->ExecQuery(language.value, filter.value, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                                  nullptr, results.GetAddressOf()))) return;
+
+    const auto deadline = Clock::now() + std::chrono::milliseconds(500);
+    while (Clock::now() < deadline) {
+        ComPtr<IWbemClassObject> record;
+        ULONG count{};
+        const auto status = results->Next(50, 1, record.GetAddressOf(), &count);
+        if (status == WBEM_S_TIMEDOUT && !count) continue;
+        if (FAILED(status) || !count) break;
+        consume(*record.Get());
+    }
+}
+
+std::vector<BrowserRole> query_browser_roles(const std::vector<ProcessIdentity>& pending) {
+    std::wstring query = L"SELECT ProcessId, CommandLine FROM Win32_Process WHERE ";
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        if (i) query += L" OR ";
+        query += L"ProcessId=" + std::to_wstring(pending[i].pid);
+    }
+
+    std::vector<BrowserRole> roles;
+    query_process_rows(query, [&](IWbemClassObject& record) {
+        const auto id = wmi_process_id(record);
+        const auto match = std::ranges::find(pending, id, &ProcessIdentity::pid);
+        if (match == pending.end()) return;
+        WmiProperty command;
+        if (FAILED(record.Get(L"CommandLine", 0, &command.value, nullptr, nullptr)) || command.text().empty() ||
+            process_identity(id) != *match) return;
+        roles.push_back({*match, chromium_role(command.value.bstrVal)});
+    });
+    return roles;
+}
+
+void sample_browser_roles(PerformanceSnapshot& snapshot, std::unordered_map<DWORD, Timing>& prior,
+                          std::future<std::vector<BrowserRole>>& query) {
+    if (query.valid() && query.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            for (const auto& role : query.get()) {
+                const auto app = std::ranges::find(snapshot.apps, role.identity, &App::identity);
+                if (app != snapshot.apps.end()) app->role = prior.at(app->pid).role = role.label;
+            }
+        } catch (const std::exception&) {
+            // The process table can still use executable names.
+        }
+    }
+    if (query.valid()) return;
+
+    constexpr std::size_t batch_limit = 48;
+    std::vector<ProcessIdentity> pending;
+    for (auto& app : snapshot.apps) {
+        if (pending.size() == batch_limit) break;
+        if (app.creation && !app.role && browser_image(app.name)) {
+            pending.push_back(app.identity());
+            app.role = prior.at(app.pid).role = "";
+        }
+    }
+    if (pending.empty()) return;
+    try {
+        query = std::async(std::launch::async, query_browser_roles, std::move(pending));
+    } catch (const std::exception&) {
+        // A failed role lookup leaves the executable name available.
+    }
+}
+
+double wmi_counter(IWbemClassObject& record, const wchar_t* name) {
+    WmiProperty property;
+    if (FAILED(record.Get(name, 0, &property.value, nullptr, nullptr))) return missing;
+    if (property.value.vt == VT_UI8) return static_cast<double>(property.value.ullVal);
+    if (property.value.vt == VT_UI4) return static_cast<double>(property.value.ulVal);
+    if (property.value.vt == VT_I4 && property.value.lVal >= 0) return static_cast<double>(property.value.lVal);
+    const auto text = property.text();
+    if (text.empty()) return missing;
+    wchar_t* end{};
+    const auto number = std::wcstod(text.data(), &end);
+    return end == text.data() + text.size() && std::isfinite(number) && number >= 0. ? number : missing;
+}
+
+struct WmiProcessCounters {
+    std::string name;
+    std::wstring creation;
+    double cpu_ticks{missing}, io_bytes{missing};
+    double memory{missing}, cpu{missing}, io{missing};
+    std::int64_t first_observed{};
+};
+struct ProcessCounterSample {
+    Clock::time_point sampled_at;
+    std::int64_t qpc{};
+    std::unordered_map<DWORD, WmiProcessCounters> processes;
+};
+
+ProcessCounterSample query_process_counters() {
+    ProcessCounterSample sample;
+    query_process_rows(L"SELECT ProcessId, Name, CreationDate, KernelModeTime, UserModeTime, WorkingSetSize, "
+                       L"ReadTransferCount, WriteTransferCount FROM Win32_Process",
+        [&](IWbemClassObject& record) {
+            const auto pid = wmi_process_id(record);
+            WmiProperty name, creation;
+            if (!pid || FAILED(record.Get(L"Name", 0, &name.value, nullptr, nullptr)) ||
+                FAILED(record.Get(L"CreationDate", 0, &creation.value, nullptr, nullptr)) ||
+                name.text().empty() || creation.text().empty()) return;
+            WmiProcessCounters readings;
+            readings.name = utf8(name.text());
+            readings.creation = creation.text();
+            readings.cpu_ticks = wmi_counter(record, L"KernelModeTime") + wmi_counter(record, L"UserModeTime");
+            readings.io_bytes = wmi_counter(record, L"ReadTransferCount") + wmi_counter(record, L"WriteTransferCount");
+            readings.memory = wmi_counter(record, L"WorkingSetSize") / mib;
+            sample.processes.emplace(pid, std::move(readings));
+        });
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    sample.qpc = qpc.QuadPart;
+    sample.sampled_at = Clock::now();
+    return sample;
+}
+
+class ProcessCounterFallback {
+public:
+    void sample(PerformanceSnapshot& output) {
+        using namespace std::chrono;
+        if (pending_.valid() && pending_.wait_for(seconds(0)) == std::future_status::ready) {
+            try {
+                update(pending_.get(), output.cores);
+            } catch (const std::exception&) {
+                // The handle-based readings are still available.
+            }
+        }
+        const bool current = Clock::now() - last_.sampled_at < seconds(4);
+        bool need_fallback{};
+        for (auto& app : output.apps) {
+            if (app.creation && std::isfinite(app.memory) && std::isfinite(app.io)) continue;
+            need_fallback = true;
+            if (!current) continue;
+            const auto found = last_.processes.find(app.pid);
+            if (found == last_.processes.end() || _stricmp(app.name.c_str(), found->second.name.c_str()) != 0) continue;
+            const auto& readings = found->second;
+            if (!std::isfinite(app.memory)) app.memory = readings.memory;
+            if (!app.creation) {
+                app.cpu = readings.cpu;
+                app.first_observed = readings.first_observed;
+            }
+            if (!std::isfinite(app.io)) app.io = readings.io;
+        }
+        if (need_fallback && !pending_.valid()) {
+            try {
+                pending_ = std::async(std::launch::async, query_process_counters);
+            } catch (const std::exception&) {
+                // Retry on a later refresh.
+            }
+        }
+    }
+
+private:
+    void update(ProcessCounterSample sample, unsigned cores) {
+        if (sample.processes.empty()) return;
+        const auto elapsed = std::chrono::duration<double>(sample.sampled_at - last_.sampled_at).count();
+        for (auto& [pid, row] : sample.processes) {
+            const auto old = last_.processes.find(pid);
+            const bool same_process = old != last_.processes.end() && row.creation == old->second.creation;
+            row.first_observed = same_process ? old->second.first_observed : sample.qpc;
+            if (!same_process || elapsed <= 0.) continue;
+            const auto cpu_time = row.cpu_ticks - old->second.cpu_ticks;
+            const auto io = row.io_bytes - old->second.io_bytes;
+            if (cores && cpu_time >= 0.)
+                row.cpu = std::clamp(100. * cpu_time / (elapsed * 10'000'000. * cores), 0., 100.);
+            if (io >= 0.) row.io = io / (mib * elapsed);
+        }
+        last_ = std::move(sample);
+    }
+
+    ProcessCounterSample last_;
+    std::future<ProcessCounterSample> pending_;
+};
 
 void sample_threads(PerformanceSnapshot& output, ProcessIdentity identity, std::vector<ThreadSample>& prior,
                     double interval) {
@@ -303,7 +682,7 @@ void sample_threads(PerformanceSnapshot& output, ProcessIdentity identity, std::
 }
 
 constexpr const char* labels[] = {"Processor", "Memory", "Disk", "Network"};
-constexpr const char* subtitles[] = {"Total CPU utilization", "Physical memory in use", "Physical disk throughput", "Active network adapters"};
+constexpr const char* subtitles[] = {"Total CPU utilization", "Physical memory in use", "Physical disk throughput", "Network throughput"};
 constexpr const char* units[] = {"%", "GiB", "MiB/s", "Mbps"};
 constexpr const char* primary_labels[] = {"Total CPU", "Total memory in use", "Read", "Receive"};
 constexpr const char* secondary_labels[] = {"", "", "Write", "Send"};
@@ -346,14 +725,14 @@ public:
 
     bool detail_ready() const {
         const auto snapshot = snapshot_.load();
-        return snapshot && detail_app_ && snapshot->detail.identity == detail_app_->identity() &&
+        return snapshot && detail_app_ && snapshot->detail.target.identity == detail_app_->identity() &&
             snapshot->detail.visible && !snapshot->detail.points.empty() &&
             std::ranges::any_of(snapshot->threads, [](const auto& thread) { return thread.creation != 0; });
     }
 
     bool detail_transfers_ready() const {
         const auto snapshot = snapshot_.load();
-        if (!snapshot || !detail_app_ || snapshot->detail.identity != detail_app_->identity()) return false;
+        if (!snapshot || !detail_app_ || snapshot->detail.target.identity != detail_app_->identity()) return false;
         const auto& points = snapshot->detail.points;
         return std::ranges::any_of(points, [](const auto& point) { return point.disk_write > 0. && point.write_iops > 0.; })
             && std::ranges::any_of(points, [](const auto& point) { return point.rx > 0. && point.tx > 0.; });
@@ -457,100 +836,118 @@ public:
             ImGui::EndTable();
         }
         ImGui::Spacing();
-        if (ImGui::Button("Watched process I/O")) selected_ = 4;
-        ImGui::SameLine();
-        if (ImGui::Button("Watched process network")) selected_ = 5;
-        ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        if (selected_ >= 4) {
-            if (snapshot) draw_watched_transfer(*snapshot);
-            return;
-        }
-        heading(subtitles[selected_], 1.28f);
+        const bool disk = selected_ == 2, network = selected_ == 3;
+        const bool compare = !watched_.empty();
+        heading(disk && disk_view_ == 3 ? "Process I/O throughput" : subtitles[selected_], 1.28f);
         ImGui::TextDisabled("Last 60 seconds");
         if (!latest) return;
-        const bool compare = selected_ < 2 && !watched_.empty();
-        if (compare) {
+
+        if (disk || network) {
+            constexpr const char* disk_views[] = {"Read + write", "Read", "Write", "All process I/O"};
+            constexpr const char* network_views[] = {"Receive + send", "Receive", "Send"};
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(154.f);
+            if (disk) ImGui::Combo("##disk-view", &disk_view_, disk_views, std::size(disk_views));
+            else ImGui::Combo("##network-view", &network_view_, network_views, std::size(network_views));
+        }
+        const bool process_io = disk && disk_view_ == 3;
+        if (compare && !process_io) {
             ImGui::SameLine();
             ImGui::Checkbox("Show system total", &show_total_);
+        }
+        const bool render_total = !process_io && (!compare || show_total_);
+        const bool memory_mib = selected_ == 1 && !render_total;
+        const auto* chart_unit = memory_mib ? "MiB" : units[selected_];
+        if (compare) {
             ImGui::SameLine();
-            if (ImGui::BeginCombo("##tracks", (std::to_string(watched_.size()) + " tracked processes").c_str())) {
-                std::optional<ProcessIdentity> remove;
+            ImGui::SetNextItemWidth(180.f);
+            if (ImGui::BeginCombo("##tracks", (std::to_string(watched_.size()) + " watched").c_str())) {
+                std::optional<WatchTarget> remove;
                 for (const auto& app : watched_) {
-                    ImGui::PushID(static_cast<int>(app.identity.pid));
-                    ImGui::PushID(app.label.c_str());
+                    ImGui::PushID(app.legend.c_str());
                     ImGui::TextColored(process_colors[app.color], "%s", app.label.c_str());
-                    const auto track = std::ranges::find(snapshot->watched, app.identity, &ProcessHistory::identity);
+                    const auto track = std::ranges::find(snapshot->watched, app.target, &ProcessHistory::target);
                     if (track != snapshot->watched.end() && !track->points.empty()) {
                         const auto& point = track->points.back();
                         ImGui::SameLine();
                         if (track->visible)
-                            ImGui::TextDisabled("%s CPU   %s", value(point.cpu,"%").c_str(), value(point.memory,"MiB").c_str());
+                            ImGui::TextDisabled("%s", value(process_reading(point, memory_mib), chart_unit).c_str());
                         else ImGui::TextDisabled("Exited or unavailable");
                     }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Remove")) remove = app.identity;
-                    ImGui::PopID();
+                    if (ImGui::SmallButton("Remove")) remove = app.target;
                     ImGui::PopID();
                 }
                 if (ImGui::Selectable("Clear all")) {
                     watched_.clear();
                     publish_watches();
                 } else if (remove) {
-                    std::erase_if(watched_, [&](const auto& app) { return app.identity == *remove; });
+                    std::erase_if(watched_, [&](const auto& app) { return app.target == *remove; });
                     publish_watches();
                 }
                 ImGui::EndCombo();
             }
         }
-        if (selected_ == 2 && !counter_disk && !trace_disk) {
-            ImGui::TextWrapped("%s", disk_capture
-                ? "Windows physical-disk counters are unavailable. Waiting for the first complete disk trace interval."
-                : "Windows physical-disk counters are unavailable. Start a Balanced or Deep capture in Trace to see disk transfers.");
+        if (process_io && !compare) {
+            ImGui::TextDisabled("Watch a process in Process activity to see its I/O.");
             return;
         }
-        if (selected_ == 2 && trace_disk) {
-            ImGui::TextDisabled("%s", disk_loss ? "Source: ETW physical disk transfers · ETW reported loss"
-                                               : "Source: ETW physical disk transfers");
-        } else if (!std::isfinite(latest->metrics[selected_].primary))
-            ImGui::TextDisabled("Waiting for a reading, or this counter is unavailable.");
-        std::array<double, history_limit> times{}, first{}, second{};
+        if (disk && render_total && trace_disk) ImGui::TextDisabled("System disk source is ETW physical transfers.");
+        if (compare && (network || (disk && !process_io))) {
+            if (!has_transfer_source(ui_network_.get()))
+                ImGui::TextDisabled("Start a live trace to see per-process transfer rates.");
+            else if (disk_loss || ui_network_->trace.live_delivery_lost)
+                ImGui::TextDisabled("Trace lost events. Per-process rates may be partial.");
+        }
+        const auto system_reading = [&](const Metric& entry) {
+            if (disk) return transfer_reading(disk_view_, entry.primary, entry.secondary);
+            if (network) return transfer_reading(network_view_, entry.primary, entry.secondary);
+            return entry.primary;
+        };
+        std::array<double, history_limit> times{}, readings{};
         int count{};
-        double ymax = 1.;
-        for (const auto& sample : snapshot->samples) {
-            const auto& entry = sample.metrics[selected_];
-            times[count] = sample.seconds - latest->seconds;
-            first[count] = entry.primary;
-            second[count++] = entry.secondary;
-            if (std::isfinite(entry.primary)) ymax = std::max(ymax, entry.primary);
-            if (std::isfinite(entry.secondary)) ymax = std::max(ymax, entry.secondary);
-        }
-        if (selected_ == 2 && trace_disk) {
-            count = 0;
-            ymax = 0.;
-            for (const auto& sample : disk_rates) {
-                times[count] = sample.midpoint - disk_rates.back().midpoint - .5;
-                first[count] = sample.read_bytes_per_second / mib;
-                second[count] = sample.write_bytes_per_second / mib;
-                ymax = std::max({ymax, first[count], second[count]});
-                ++count;
+        bool have_system_reading{};
+        double ymax = disk || network || memory_mib ? .05 : 1.;
+        const auto add_system_point = [&](double time, double amount) {
+            times[count] = time;
+            readings[count++] = amount;
+            if (std::isfinite(amount)) {
+                have_system_reading = true;
+                ymax = std::max(ymax, amount * 1.15);
             }
+        };
+        if (render_total && disk && trace_disk) {
+            for (const auto& sample : disk_rates.last(std::min<std::size_t>(disk_rates.size(), history_limit))) {
+                add_system_point(sample.midpoint - disk_rates.back().midpoint - .5,
+                    system_reading({sample.read_bytes_per_second / mib, sample.write_bytes_per_second / mib}));
+            }
+        } else if (render_total) {
+            for (const auto& sample : snapshot->samples)
+                add_system_point(sample.seconds - latest->seconds, system_reading(sample.metrics[selected_]));
         }
-        const bool render_total = !compare || show_total_;
-        ymax = selected_ == 0 ? 100. : selected_ == 1 && std::isfinite(latest->ram_total)
-            ? latest->ram_total : std::max(1., ymax * 1.15);
-        if (!render_total) {
-            ymax = selected_ == 0 ? 1. : .05;
+        if (render_total && !have_system_reading) {
+            if (disk && !disk_capture)
+                ImGui::TextDisabled("System disk rate unavailable. Start a live trace for ETW disk measurements.");
+            else
+                ImGui::TextDisabled("Waiting for a system reading.");
+        }
+        if (compare) {
             for (const auto& series : snapshot->watched) {
                 for (const auto& point : series.points) {
-                    const double reading = process_reading(point);
+                    const double reading = process_reading(point, memory_mib);
                     if (std::isfinite(reading) && point.seconds >= latest->seconds - 60.)
-                        ymax = std::max(ymax, reading * 1.2);
+                        ymax = std::max(ymax, reading * 1.15);
                 }
             }
         }
-        const char* chart_unit = selected_ == 1 && !render_total ? "MiB" : units[selected_];
+        if (render_total && selected_ == 0) ymax = 100.;
+        if (render_total && selected_ == 1 && latest->ram_total > 0) ymax = latest->ram_total;
+        constexpr const char* disk_system[] = {"System read + write", "System read", "System write"};
+        constexpr const char* network_system[] = {"Adapters receive + send", "Adapters receive", "Adapters send"};
+        const auto* system_label = disk && !process_io ? disk_system[disk_view_] :
+            network ? network_system[network_view_] : primary_labels[selected_];
         ImGui::PushID(selected_);
         if (ImPlot::BeginPlot("##system-history", ImVec2(-1, ImGui::GetContentRegionAvail().y),
                              ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
@@ -560,30 +957,26 @@ public:
             ImPlot::SetupAxisFormat(ImAxis_X1, "%.0f s");
             ImPlot::SetupLegend(compare ? ImPlotLocation_East : ImPlotLocation_NorthWest,
                 compare ? ImPlotLegendFlags_Outside : ImPlotLegendFlags_Horizontal);
-            if (render_total) {
+            if (have_system_reading) {
                 auto fill = colors[selected_]; fill.w = .14f;
                 ImPlot::SetNextFillStyle(fill);
-                ImPlot::PlotShaded(primary_labels[selected_], times.data(), first.data(), count, 0.);
+                ImPlot::PlotShaded(system_label, times.data(), readings.data(), count, 0.);
                 ImPlot::SetNextLineStyle(colors[selected_], 2.5f);
-                ImPlot::PlotLine(primary_labels[selected_], times.data(), first.data(), count);
-            }
-            if (selected_ >= 2) {
-                ImPlot::SetNextLineStyle(second_color, 2.5f);
-                ImPlot::PlotLine(secondary_labels[selected_], times.data(), second.data(), count);
+                ImPlot::PlotLine(system_label, times.data(), readings.data(), count);
             }
             if (compare) {
                 for (const auto& app : watched_) {
-                    const auto track = std::ranges::find(snapshot->watched, app.identity, &ProcessHistory::identity);
+                    const auto track = std::ranges::find(snapshot->watched, app.target, &ProcessHistory::target);
                     if (track == snapshot->watched.end()) continue;
                     int n{};
                     for (const auto& point : track->points) {
                         times[n] = point.seconds - latest->seconds;
-                        first[n++] = process_reading(point);
+                        readings[n++] = process_reading(point, memory_mib);
                     }
                     ImPlot::SetNextLineStyle(process_colors[app.color], 2.f);
                     ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 2.f, process_colors[app.color], 0,
                                                process_colors[app.color]);
-                    ImPlot::PlotLine(app.legend.c_str(), times.data(), first.data(), n);
+                    ImPlot::PlotLine(app.legend.c_str(), times.data(), readings.data(), n);
                 }
             }
             ImPlot::EndPlot();
@@ -609,87 +1002,93 @@ public:
             return false;
         }
         heading("Process activity", 1.65f);
-        ImGui::SetNextItemWidth(340);
-        if (ImGui::InputTextWithHint("##process-filter", "Search by process name or PID", search_.data(), search_.size()))
+        const bool available = snapshot && snapshot->process_snapshot;
+        if (available) {
+            std::erase_if(selection_, [&](const ProcessIdentity& identity) {
+                return std::ranges::none_of(snapshot->apps, [&](const App& app) { return app.identity() == identity; });
+            });
+        }
+        const auto toolbar_width = ImGui::GetContentRegionAvail().x;
+        ImGui::SetNextItemWidth(std::clamp(toolbar_width * .29f, 160.f, 320.f));
+        if (ImGui::InputTextWithHint("##process-filter", "Search by name, role or PID", search_.data(), search_.size()))
             focused_pid_.reset();
         ImGui::SameLine();
-        ImGui::TextDisabled("%zu watched", watched_.size());
+        const bool grouping_changed = ImGui::Checkbox("Group subprocesses", &group_processes_);
         ImGui::SameLine();
-        ImGui::BeginDisabled(watched_.empty());
-        const bool show_charts = ImGui::Button("Show on charts");
+        ImGui::BeginDisabled(!available);
+        if (ImGui::Button("Actions")) ImGui::OpenPopup("##process-actions");
         ImGui::EndDisabled();
+        bool show_charts{};
+        if (!watched_.empty()) {
+            ImGui::SameLine();
+            show_charts = ImGui::Button("Show on charts");
+        }
+        if (!selection_.empty() || !watched_.empty()) {
+            std::string status;
+            if (!selection_.empty()) status = std::to_string(selection_.size()) + " selected";
+            if (!watched_.empty()) {
+                if (!status.empty()) status += "  |  ";
+                status += std::to_string(watched_.size()) + " watched";
+            }
+            const auto used = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+            if (used + ImGui::CalcTextSize(status.c_str()).x + 24.f < toolbar_width) ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", status.c_str());
+        }
         if (!notice_.empty()) ImGui::TextWrapped("%s", notice_.c_str());
-        if (!snapshot || !snapshot->process_snapshot) {
+        if (!available) {
             ImGui::TextDisabled("Process readings are unavailable.");
             confirm_action();
             return show_charts;
         }
-        std::erase_if(selection_, [&](const ProcessIdentity& identity) {
-            return std::ranges::none_of(snapshot->apps, [&](const App& app) { return app.identity() == identity; });
-        });
-        if (ImGui::Button("Select all results") ||
-            (!ImGui::GetIO().WantTextInput && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_A))) {
-            select_all_ = true;
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(selection_.empty());
-        if (ImGui::Button("Clear selection")) selection_.clear();
-        ImGui::SameLine();
-        if (ImGui::Button("Actions")) ImGui::OpenPopup("##process-actions");
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::TextDisabled("%zu selected", selection_.size());
+        if (!ImGui::GetIO().WantTextInput && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_A)) select_all_ = true;
+        const auto scale = ImGui::GetFontSize() / 16.f;
+        ImGui::Spacing();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.f * scale, 2.f * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.f * scale, 3.f * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, scale);
         const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable |
-                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp;
-        if (!ImGui::BeginTable("AppActivityV2", 8, flags, ImVec2(-1, -1))) return show_charts;
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_WidthFixed, 28.f);
-        ImGui::TableSetupColumn("Process", ImGuiTableColumnFlags_None, 2.7f);
-        ImGui::TableSetupColumn("CPU", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending, 1.f);
-        ImGui::TableSetupColumn("Memory", ImGuiTableColumnFlags_PreferSortDescending, 1.f);
-        ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_None, .7f);
-        ImGui::TableSetupColumn("Threads", ImGuiTableColumnFlags_None, .7f);
-        ImGui::TableSetupColumn("Process I/O", ImGuiTableColumnFlags_PreferSortDescending, 1.15f);
-        ImGui::TableSetupColumn("Watch", ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_WidthFixed, 62.f);
+                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_NoBordersInBodyUntilResize |
+                           ImGuiTableFlags_SizingStretchProp;
+        if (!ImGui::BeginTable("AppActivityV3", 9, flags, ImVec2(-1, -1))) {
+            ImGui::PopStyleVar(3);
+            return show_charts;
+        }
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_WidthFixed, 20.f * scale);
+        ImGui::TableSetupColumn("Process", 0, 3.f);
+        ImGui::TableSetupColumn("CPU", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending, .75f);
+        ImGui::TableSetupColumn("Memory", ImGuiTableColumnFlags_PreferSortDescending, .9f);
+        ImGui::TableSetupColumn("PID", 0, .56f);
+        ImGui::TableSetupColumn("Threads", 0, .56f);
+        ImGui::TableSetupColumn("Process I/O", ImGuiTableColumnFlags_PreferSortDescending, 1.f);
+        ImGui::TableSetupColumn("Network", ImGuiTableColumnFlags_PreferSortDescending, 1.f);
+        ImGui::TableSetupColumn("Watch", ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_WidthFixed, 47.f * scale);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
         auto* sort = ImGui::TableGetSortSpecs();
-        if (snapshot != activity_snapshot_ || search_changed_ != search_.data() ||
+        const bool search_changed = search_changed_ != search_.data();
+        if (snapshot != activity_snapshot_ || search_changed || grouping_changed ||
             focused_pid_ != previous_focus_ || (sort && sort->SpecsDirty)) {
-            activity_snapshot_ = snapshot;
             search_changed_ = search_.data();
             previous_focus_ = focused_pid_;
-            visible_.clear();
-            auto lower = [](std::string text) {
-                for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-                return text;
-            };
-            const auto term = lower(search_.data());
-            for (const auto& app : snapshot->apps) {
-                if (focused_pid_ ? app.pid == *focused_pid_ :
-                    term.empty() || lower(app.name).contains(term) || std::to_string(app.pid).contains(term))
-                    visible_.push_back(&app);
-            }
-            const auto column = sort && sort->SpecsCount ? sort->Specs[0].ColumnIndex - 1 : 1;
+            const auto column = sort && sort->SpecsCount ? sort->Specs[0].ColumnIndex : 2;
             const auto ascending = sort && sort->SpecsCount && sort->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
-            std::ranges::sort(visible_, [&](const App* a, const App* b) {
-                if (column == 0 && a->name != b->name) return ascending ? a->name < b->name : a->name > b->name;
-                const auto number = [column](const App* app) {
-                    switch (column) {
-                    case 1: return app->cpu;
-                    case 2: return app->memory;
-                    case 4: return static_cast<double>(app->threads);
-                    case 5: return app->io;
-                    default: return static_cast<double>(app->pid);
-                    }
-                };
-                if (column != 0) {
-                    const double left = number(a), right = number(b);
-                    if (std::isfinite(left) != std::isfinite(right)) return std::isfinite(left);
-                    if (std::isfinite(left) && left != right) return ascending ? left < right : left > right;
-                }
-                return a->pid < b->pid;
-            });
+            rebuild_process_groups(*snapshot, column, ascending, search_changed || grouping_changed);
+            activity_snapshot_ = snapshot;
             if (sort) sort->SpecsDirty = false;
+        }
+        process_rows_.clear();
+        visible_.clear();
+        for (const auto& group : process_groups_) {
+            const bool grouped = group.members.size() > 1;
+            if (grouped) {
+                process_rows_.push_back({&group});
+                if (!group_expanded(group.root->identity())) continue;
+            }
+            for (const auto* app : group.visible_members) {
+                process_rows_.push_back({grouped ? &group : nullptr, app});
+                visible_.push_back(app);
+            }
         }
         if (select_all_) {
             selection_.clear();
@@ -698,17 +1097,24 @@ public:
             select_all_ = false;
         }
         ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(visible_.size()));
+        clipper.Begin(static_cast<int>(process_rows_.size()));
+        const auto row_height = ImGui::GetFrameHeight() + 2 * ImGui::GetStyle().CellPadding.y;
         while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-            const auto& app = *visible_[i];
+            const auto& row = process_rows_[i];
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
+            if (!row.app) {
+                draw_process_group(*row.group);
+                continue;
+            }
+            const auto& app = *row.app;
             ImGui::PushID(static_cast<int>(app.pid));
-            const auto watching = std::ranges::find(watched_, app.identity(), &WatchedApp::identity);
+            ImGui::PushID(std::to_string(app.creation).c_str());
+            const auto watching = std::ranges::find(watched_, WatchTarget{app.identity()}, &WatchedApp::target);
             bool checked = watching != watched_.end();
             bool selected = is_selected(app.identity());
-            ImGui::TableNextRow();
             ImGui::TableNextColumn();
             if (ImGui::Checkbox("##select", &selected)) {
-                if (ImGui::GetIO().KeyShift) select_range(i);
+                if (ImGui::GetIO().KeyShift) select_range(app);
                 else {
                     if (selected) selection_.push_back(app.identity());
                     else std::erase(selection_, app.identity());
@@ -716,52 +1122,62 @@ public:
                 }
             }
             ImGui::TableNextColumn();
-            if (icons_) { icons_->draw(app.path); ImGui::SameLine(); }
+            if (row.group) ImGui::Indent();
+            if (icons_ && (!row.group || (!app.path.empty() && app.path != row.group->root->path))) {
+                icons_->draw(app.path);
+                ImGui::SameLine(0, 7.f * scale);
+            }
+            ImGui::AlignTextToFramePadding();
             if (checked) ImGui::PushStyleColor(ImGuiCol_Text, process_colors[watching->color]);
-            auto label = app.name;
+            auto label = std::string(process_label(app));
+            if (!row.group && app.role && *app.role) label += " (" + app.name + ")";
             std::ranges::replace(label, '#', ' ');
             label += "###process";
-            if (ImGui::Selectable(label.c_str(), is_selected(app.identity()), ImGuiSelectableFlags_SpanAllColumns)) {
-                if (ImGui::GetIO().KeyShift) select_range(i);
-                else if (ImGui::GetIO().KeyCtrl) {
-                    if (is_selected(app.identity())) std::erase(selection_, app.identity());
-                    else selection_.push_back(app.identity());
-                    selection_anchor_ = app.identity();
-                } else open_details(app);
-            }
+            const auto hovered_column = ImGui::TableGetHoveredColumn();
+            const bool over_checkbox = hovered_column == 0 || hovered_column == ImGui::TableGetColumnCount() - 1;
+            const auto row_flags = ImGuiSelectableFlags_AllowDoubleClick |
+                (over_checkbox ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_SpanAllColumns);
+            const bool activate = ImGui::Selectable(label.c_str(), is_selected(app.identity()), row_flags);
             if (checked) ImGui::PopStyleColor();
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                if (!is_selected(app.identity())) selection_ = {app.identity()};
-                selection_anchor_ = app.identity();
-                context_app_ = app;
-                context_requested_ = true;
+            if (row.group) ImGui::Unindent();
+            if (activate) {
+                const bool double_click = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                const bool shift = ImGui::GetIO().KeyShift, ctrl = ImGui::GetIO().KeyCtrl;
+                if (!shift && !ctrl) {
+                    if (double_click && last_clicked_process_ == app.identity()) {
+                        open_details(app);
+                    } else {
+                        selection_ = {app.identity()};
+                        selection_anchor_ = app.identity();
+                        last_clicked_process_ = ImGui::IsMouseReleased(ImGuiMouseButton_Left) ?
+                            std::optional(app.identity()) : std::nullopt;
+                    }
+                } else if (!double_click) {
+                    last_clicked_process_.reset();
+                    if (shift) select_range(app);
+                    else {
+                        if (is_selected(app.identity())) std::erase(selection_, app.identity());
+                        else selection_.push_back(app.identity());
+                        selection_anchor_ = app.identity();
+                    }
+                }
             }
-            ImGui::TableNextColumn();
-            heat_cell(app.cpu / 20.);
-            ImGui::TextUnformatted(value(app.cpu, "%").c_str());
-            ImGui::TableNextColumn();
-            heat_cell(app.memory / 1600.);
-            ImGui::TextUnformatted(value(app.memory, "MiB").c_str());
-            ImGui::TableNextColumn(); ImGui::Text("%lu", static_cast<unsigned long>(app.pid));
-            ImGui::TableNextColumn(); ImGui::Text("%lu", static_cast<unsigned long>(app.threads));
-            ImGui::TableNextColumn(); heat_cell(app.io / 10.);
-            ImGui::TextUnformatted(value(app.io, "MiB/s").c_str());
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Read and write throughput across files, network and devices.");
+            if (!over_checkbox)
+                ImGui::OpenPopupOnItemClick("##process-menu", ImGuiPopupFlags_MouseButtonRight);
+            if (ImGui::BeginPopup("##process-menu")) {
+                process_menu(*snapshot, &app);
+                ImGui::EndPopup();
+            }
+            draw_process_readings(app, app.pid);
             ImGui::TableNextColumn();
             ImGui::BeginDisabled(!app.creation || (!checked && watched_.size() == watch_limit));
             if (ImGui::Checkbox("##watch", &checked)) toggle_watch(app, checked);
             ImGui::EndDisabled();
             ImGui::PopID();
+            ImGui::PopID();
         }
         ImGui::EndTable();
-        if (context_requested_) {
-            ImGui::OpenPopup("##process-menu");
-            context_requested_ = false;
-        }
-        if (ImGui::BeginPopup("##process-menu")) {
-            process_menu(*snapshot, context_app_ ? &*context_app_ : nullptr);
-            ImGui::EndPopup();
-        }
+        ImGui::PopStyleVar(3);
         if (ImGui::BeginPopup("##process-actions")) {
             process_menu(*snapshot, nullptr);
             ImGui::EndPopup();
@@ -776,6 +1192,7 @@ private:
         Action action;
         std::vector<App> apps;
         std::optional<ThreadIdentity> thread;
+        std::string group_name{};
     };
 
     static bool actionable(const App& app) {
@@ -786,7 +1203,195 @@ private:
         return std::ranges::find(selection_, identity) != selection_.end();
     }
 
-    void select_range(int row) {
+    bool group_expanded(ProcessIdentity root) const {
+        return std::ranges::find(expanded_process_groups_, root) != expanded_process_groups_.end();
+    }
+
+    void rebuild_process_groups(const PerformanceSnapshot& snapshot, int column, bool ascending, bool new_filter) {
+        const auto term = lower_process_text(search_changed_);
+        const bool group_processes = group_processes_ && !focused_pid_;
+        std::unordered_map<DWORD, const App*> processes;
+        if (group_processes) {
+            for (const auto& app : snapshot.apps) processes.emplace(app.pid, &app);
+            std::erase_if(expanded_process_groups_, [&](const ProcessIdentity& identity) {
+                const auto process = processes.find(identity.pid);
+                return process == processes.end() || process->second->identity() != identity;
+            });
+        }
+        std::unordered_map<DWORD, std::size_t> root_indices;
+        std::vector<ProcessIdentity> previous_matches;
+        if (!term.empty() && !new_filter) {
+            for (const auto& group : process_groups_) previous_matches.push_back(group.root->identity());
+        }
+        process_groups_.clear();
+        for (const auto& app : snapshot.apps) {
+            const auto* root = group_processes ? processes.at(app.group_root.pid) : &app;
+            const auto [index, inserted] = root_indices.try_emplace(root->pid, process_groups_.size());
+            if (inserted) process_groups_.push_back({root, {}, {}, {}});
+            auto& group = process_groups_[index->second];
+            group.members.push_back(&app);
+            add_readings(group.totals, app);
+            const bool match = focused_pid_ ? app.pid == *focused_pid_ :
+                term.empty() || lower_process_text(app.name).contains(term) ||
+                lower_process_text(process_label(app)).contains(term) ||
+                lower_process_text(group_label(*root)).contains(term) || std::to_string(app.pid).contains(term);
+            if (match) group.visible_members.push_back(&app);
+        }
+        std::erase_if(process_groups_, [](const auto& group) { return group.visible_members.empty(); });
+        for (auto& group : process_groups_) {
+            const auto identity = group.root->identity();
+            if (!term.empty() && group.members.size() > 1 && !group_expanded(identity) &&
+                std::ranges::find(previous_matches, identity) == previous_matches.end())
+                expanded_process_groups_.push_back(identity);
+            std::ranges::sort(group.visible_members, [&](const App* left, const App* right) {
+                if (column != network_column && (left == group.root || right == group.root))
+                    return left != right && left == group.root;
+                return process_less(*left, *left, process_label(*left), *right, *right, process_label(*right),
+                                    column, ascending);
+            });
+        }
+        std::ranges::sort(process_groups_, [&](const auto& left, const auto& right) {
+            const auto* left_name = left.members.size() > 1 ? group_label(*left.root) : process_label(*left.root);
+            const auto* right_name = right.members.size() > 1 ? group_label(*right.root) : process_label(*right.root);
+            return process_less(left.totals, *left.root, left_name, right.totals, *right.root, right_name,
+                                column, ascending);
+        });
+    }
+
+    void set_group_selection(const ProcessGroup& group, bool checked, bool replace = false) {
+        if (replace) selection_.clear();
+        for (const auto* app : group.members) {
+            const auto identity = app->identity();
+            if (checked && !is_selected(identity)) selection_.push_back(identity);
+            if (!checked) std::erase(selection_, identity);
+        }
+        selection_anchor_ = group.root->identity();
+        last_clicked_process_.reset();
+    }
+
+    void toggle_group_expansion(ProcessIdentity identity) {
+        if (group_expanded(identity)) std::erase(expanded_process_groups_, identity);
+        else expanded_process_groups_.push_back(identity);
+    }
+
+    void draw_process_group(const ProcessGroup& group) {
+        const auto identity = group.root->identity();
+        const auto open = group_expanded(identity);
+        const auto selected_count = std::ranges::count_if(group.members, [&](const App* app) {
+            return is_selected(app->identity());
+        });
+        bool selected = static_cast<std::size_t>(selected_count) == group.members.size();
+        ImGui::PushID(static_cast<int>(identity.pid));
+        ImGui::PushID(std::to_string(identity.creation).c_str());
+        ImGui::PushID("group");
+        ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(ImGuiCol_Header, .45f));
+        ImGui::TableSetColumnIndex(0);
+        ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, selected_count > 0 && !selected);
+        if (ImGui::Checkbox("##select-group", &selected)) set_group_selection(group, selected);
+        ImGui::PopItemFlag();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select or clear every process in this group.");
+
+        ImGui::TableSetColumnIndex(1);
+        const auto extent = ImGui::GetFrameHeight();
+        const auto disclosure = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##expand-group", {extent, extent}, ImGuiButtonFlags_EnableNav))
+            toggle_group_expansion(identity);
+        const bool over_disclosure = ImGui::IsItemHovered();
+        const auto mid = ImVec2(disclosure.x + extent * .5f, disclosure.y + extent * .5f);
+        const auto radius = extent * .17f;
+        const ImVec2 down[] = {{mid.x - radius, mid.y - radius * .55f}, {mid.x, mid.y + radius * .55f},
+                              {mid.x + radius, mid.y - radius * .55f}};
+        const ImVec2 right[] = {{mid.x - radius * .55f, mid.y - radius}, {mid.x + radius * .55f, mid.y},
+                               {mid.x - radius * .55f, mid.y + radius}};
+        ImGui::GetWindowDrawList()->AddPolyline(open ? down : right, 3,
+            ImGui::GetColorU32(over_disclosure ? ImGuiCol_Text : ImGuiCol_TextDisabled), ImDrawFlags_None, 1.5f);
+        if (over_disclosure) ImGui::SetTooltip(open ? "Collapse processes" : "Expand processes");
+        ImGui::SameLine(0, 2.f);
+        if (icons_) {
+            icons_->draw(group.root->path);
+            ImGui::SameLine();
+        }
+        const auto target = WatchTarget{identity, true};
+        const auto watching = std::ranges::find(watched_, target, &WatchedApp::target);
+        const bool showing_watch = watching != watched_.end();
+        if (showing_watch) ImGui::PushStyleColor(ImGuiCol_Text, process_colors[watching->color]);
+        ImGui::AlignTextToFramePadding();
+        auto label = std::string(group_label(*group.root));
+        std::ranges::replace(label, '#', ' ');
+        label += " (" + std::to_string(group.members.size()) + ")###group-name";
+        const auto column = ImGui::TableGetHoveredColumn();
+        const bool over_control = over_disclosure || column == 0 || column == ImGui::TableGetColumnCount() - 1;
+        const auto flags = ImGuiSelectableFlags_AllowDoubleClick |
+            (over_control ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_SpanAllColumns);
+        if (ImGui::Selectable(label.c_str(), selected, flags)) {
+            const bool ctrl = ImGui::GetIO().KeyCtrl, shift = ImGui::GetIO().KeyShift;
+            if (!ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) set_group_selection(group, !ctrl || !selected, !ctrl && !shift);
+            else if (!ctrl && !shift) toggle_group_expansion(identity);
+        }
+        if (showing_watch) ImGui::PopStyleColor();
+        if (!over_control) ImGui::OpenPopupOnItemClick("##group-menu", ImGuiPopupFlags_MouseButtonRight);
+        if (ImGui::BeginPopup("##group-menu")) {
+            group_menu(group, selected);
+            ImGui::EndPopup();
+        }
+        draw_process_readings(group.totals, 0);
+        ImGui::TableNextColumn();
+        bool checked = std::ranges::find(watched_, target, &WatchedApp::target) != watched_.end();
+        ImGui::BeginDisabled(!checked && watched_.size() == watch_limit);
+        if (ImGui::Checkbox("##watch-group", &checked)) toggle_watch(*group.root, checked, true);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Watch the combined usage of this group.");
+        ImGui::PopID();
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+
+    static void draw_metric(std::string_view text) {
+        ImGui::AlignTextToFramePadding();
+        const auto width = ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
+        const auto space = ImGui::GetContentRegionAvail().x;
+        if (space > width) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + space - width);
+        ImGui::TextUnformatted(text.data(), text.data() + text.size());
+    }
+
+    static void draw_reading(double reading, const char* unit) {
+        if (std::isfinite(reading)) {
+            draw_metric(value(reading, unit));
+            return;
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        draw_metric("-");
+        ImGui::PopStyleColor();
+    }
+
+    static void draw_process_readings(const ProcessReadings& readings, DWORD pid) {
+        ImGui::TableNextColumn(); heat_cell(readings.cpu / 20.);
+        draw_reading(readings.cpu, "%");
+        if (!std::isfinite(readings.cpu) && ImGui::IsItemHovered()) ImGui::SetTooltip("CPU reading unavailable.");
+        ImGui::TableNextColumn(); heat_cell(readings.memory / 1600.);
+        draw_reading(readings.memory, "MiB");
+        if (!std::isfinite(readings.memory) && ImGui::IsItemHovered()) ImGui::SetTooltip("Memory reading unavailable.");
+        ImGui::TableNextColumn();
+        if (pid) draw_metric(std::to_string(pid));
+        ImGui::TableNextColumn(); draw_metric(std::to_string(readings.threads));
+        ImGui::TableNextColumn(); heat_cell(readings.io / 10.);
+        draw_reading(readings.io, "MiB/s");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(std::isfinite(readings.io) ?
+                "Read and write throughput across files, network and devices." : "Process I/O reading unavailable.");
+        ImGui::TableNextColumn();
+        const auto network = (readings.rx + readings.tx) / 1024.;
+        heat_cell(network / 10.);
+        draw_reading(network, "MiB/s");
+        if (ImGui::IsItemHovered()) {
+            if (std::isfinite(network)) ImGui::SetTooltip("Received %s\nSent %s",
+                value(readings.rx / 1024., "MiB/s").c_str(), value(readings.tx / 1024., "MiB/s").c_str());
+            else ImGui::SetTooltip("No usable live TCP/UDP sample for this process yet.");
+        }
+    }
+
+    void select_range(const App& clicked) {
+        const auto row = static_cast<int>(std::ranges::find(visible_, &clicked) - visible_.begin());
         const auto anchor = std::ranges::find_if(visible_, [&](const App* item) {
             return selection_anchor_ == item->identity();
         });
@@ -798,32 +1403,58 @@ private:
     }
 
     void open_details(const App& app) {
+        last_clicked_process_.reset();
         detail_app_ = app;
-        if (app.creation) detail_request_.store(std::make_shared<WatchRequest>(WatchRequest{app.identity(), app.first_observed}));
+        process_network_open_ = false;
+        if (app.creation) detail_request_.store(
+            std::make_shared<WatchRequest>(WatchRequest{WatchTarget{app.identity()}, app.first_observed}));
         else detail_request_.store({});
-        thread_context_.reset();
+        selected_thread_.reset();
     }
 
     void close_details() {
         detail_app_.reset();
         detail_request_.store({});
-        thread_context_.reset();
+        selected_thread_.reset();
     }
 
     void process_menu(const PerformanceSnapshot& snapshot, const App* context) {
-        if (context && ImGui::MenuItem("Process details")) open_details(*context);
-        if (context && ImGui::MenuItem("Live packets...", nullptr, false, context->creation != 0))
-            packet_target_ = PacketTarget{context->identity(), context->name};
+        if (context) {
+            if (ImGui::MenuItem("Process details")) open_details(*context);
+            if (ImGui::MenuItem("Network", nullptr, false, context->creation != 0)) {
+                open_details(*context);
+                process_network_open_ = true;
+            }
+            if (ImGui::MenuItem("Live packets...", nullptr, false, context->creation != 0))
+                packet_target_ = PacketTarget{context->identity(), context->name};
+            watch_menu_item(*context);
+        }
         std::vector<App> targets;
-        for (const auto& app : snapshot.apps)
-            if (actionable(app) && is_selected(app.identity())) targets.push_back(app);
+        if (context && !is_selected(context->identity())) {
+            if (actionable(*context)) targets.push_back(*context);
+        } else {
+            for (const auto& app : snapshot.apps)
+                if (actionable(app) && is_selected(app.identity())) targets.push_back(app);
+        }
         execution_menu(targets);
         ImGui::Separator();
-        if (ImGui::MenuItem("Select all results", "Ctrl+A")) select_all_ = true;
+        if (ImGui::MenuItem("Select visible processes", "Ctrl+A")) select_all_ = true;
         if (ImGui::MenuItem("Clear selection", nullptr, false, !selection_.empty())) selection_.clear();
     }
 
-    void execution_menu(const std::vector<App>& targets) {
+    void group_menu(const ProcessGroup& group, bool selected) {
+        watch_menu_item(*group.root, true);
+        if (ImGui::MenuItem(selected ? "Clear group selection" : "Select group"))
+            set_group_selection(group, !selected, !selected);
+        ImGui::Separator();
+        std::vector<App> targets;
+        if (actionable(*group.root)) targets.push_back(*group.root);
+        for (const auto* app : group.members)
+            if (app != group.root && actionable(*app)) targets.push_back(*app);
+        execution_menu(targets, group_label(*group.root));
+    }
+
+    void execution_menu(const std::vector<App>& targets, const char* group = nullptr) {
         if (action_busy_.load()) {
             ImGui::TextDisabled("Processing actions...");
             return;
@@ -834,12 +1465,15 @@ private:
             if (execution_.owns_suspend(app.identity())) suspended.push_back(app);
             else running.push_back(app);
         }
-        if (ImGui::MenuItem("Suspend...", nullptr, false, !running.empty()))
-            queue_action({Action::suspend, std::move(running), {}});
-        if (ImGui::MenuItem("Resume suspended", nullptr, false, !suspended.empty()))
-            queue_action({Action::resume, std::move(suspended), {}});
-        if (ImGui::MenuItem("End process...", nullptr, false, !targets.empty()))
-            queue_action({Action::end, targets, {}});
+        if (ImGui::MenuItem(group ? "Suspend group..." : "Suspend...", nullptr, false, !running.empty()))
+            queue_action({Action::suspend, std::move(running), {}, group ? group : ""});
+        if (ImGui::MenuItem(group ? "Resume suspended in group" : "Resume suspended", nullptr, false, !suspended.empty()))
+            queue_action({Action::resume, std::move(suspended), {}, group ? group : ""});
+        if (ImGui::MenuItem(group ? "End group..." : "End process...", nullptr, false, !targets.empty())) {
+            auto ending = targets;
+            std::ranges::stable_sort(ending, {}, [](const App& app) { return app.identity() != app.group_root; });
+            queue_action({Action::end, std::move(ending), {}, group ? group : ""});
+        }
     }
 
     void queue_action(ActionRequest request) {
@@ -905,7 +1539,7 @@ private:
     }
 
     struct WatchedApp {
-        ProcessIdentity identity;
+        WatchTarget target;
         std::string label, legend;
         std::size_t color;
         std::int64_t start{};
@@ -915,40 +1549,60 @@ private:
         if (std::isfinite(strength) && strength > 0) {
             ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,
                 ImGui::ColorConvertFloat4ToU32(ImVec4(.15f,.63f,.60f,
-                    static_cast<float>(std::clamp(strength, .025, 1.) * .23))));
+                    static_cast<float>(std::clamp(strength, .025, 1.) * .14))));
         }
     }
 
-    double process_reading(const ProcessPoint& point) const {
-        if (selected_ == 0) return point.cpu;
-        return show_total_ ? point.memory / 1024. : point.memory;
+    static double transfer_reading(int view, double first, double second) {
+        if (view == 1) return first;
+        if (view == 2) return second;
+        return first + second;
+    }
+
+    double process_reading(const ProcessPoint& point, bool memory_mib) const {
+        switch (selected_) {
+        case 0: return point.cpu;
+        case 1: return memory_mib ? point.memory : point.memory / 1024.;
+        case 2: return disk_view_ == 3 ? point.io : transfer_reading(disk_view_, point.disk_read, point.disk_write);
+        default: return transfer_reading(network_view_, point.rx, point.tx) * (1024. * 8 / 1'000'000.);
+        }
     }
 
     void publish_watches() {
         auto selection = std::make_shared<std::vector<WatchRequest>>();
-        for (const auto& app : watched_) selection->push_back({app.identity, app.start});
+        for (const auto& app : watched_) selection->push_back({app.target, app.start});
         requested_.store(std::move(selection));
     }
 
-    void toggle_watch(const App& app, bool checked) {
+    void toggle_watch(const App& app, bool checked, bool group = false) {
         const auto identity = app.identity();
+        const WatchTarget target{identity, group};
         if (checked && watched_.size() < watch_limit && identity.creation &&
-            std::ranges::find(watched_, identity, &WatchedApp::identity) == watched_.end()) {
+            std::ranges::find(watched_, target, &WatchedApp::target) == watched_.end()) {
             std::array<bool, watch_limit> used{};
             for (const auto& entry : watched_) used[entry.color] = true;
             const auto color = static_cast<std::size_t>(std::ranges::find(used, false) - used.begin());
             const auto pid = std::to_string(app.pid);
-            auto display = app.name;
+            auto display = group ? std::string(group_label(app)) + " group" : app.name;
             std::ranges::replace(display, '#', ' ');
             const auto name = display + " (" + pid + ")";
             LARGE_INTEGER started{};
             QueryPerformanceCounter(&started);
-            watched_.push_back({identity, name, name + "###" + pid + "-" + std::to_string(identity.creation),
+            watched_.push_back({target, name, name + "###" + pid + "-" + std::to_string(identity.creation) +
+                                (group ? "-group" : ""),
                                 color, started.QuadPart});
         } else if (!checked) {
-            std::erase_if(watched_, [&](const auto& entry) { return entry.identity == identity; });
+            std::erase_if(watched_, [&](const auto& entry) { return entry.target == target; });
         }
         publish_watches();
+    }
+
+    void watch_menu_item(const App& app, bool group = false) {
+        const WatchTarget target{app.identity(), group};
+        const bool watching = std::ranges::find(watched_, target, &WatchedApp::target) != watched_.end();
+        const bool available = app.creation && (watching || watched_.size() < watch_limit);
+        const char* action = group ? (watching ? "Unwatch group" : "Watch group") : (watching ? "Unwatch" : "Watch");
+        if (ImGui::MenuItem(action, nullptr, false, available)) toggle_watch(app, !watching, group);
     }
 
     void confirm_action() {
@@ -962,6 +1616,8 @@ private:
             const bool ending = request.action == Action::end;
             const char* verb = ending ? "End" : "Suspend";
             if (request.thread) ImGui::Text("%s thread %lu?", verb, static_cast<unsigned long>(request.thread->tid));
+            else if (!request.group_name.empty()) ImGui::Text("%s %s group (%zu processes)?", verb,
+                request.group_name.c_str(), request.apps.size());
             else if (request.apps.size() == 1) {
                 const auto& app = request.apps.front();
                 ImGui::Text("%s %s (PID %lu)?", verb, app.name.c_str(), static_cast<unsigned long>(app.pid));
@@ -984,34 +1640,53 @@ private:
     }
 
     void draw_process_details(const PerformanceSnapshot* snapshot) {
+        if (process_network_open_) {
+            if (ImGui::Button("Back to process details")) { process_network_open_ = false; return; }
+            const auto& app = *detail_app_;
+            ImGui::SameLine();
+            if (ImGui::Button("Live packets...")) packet_target_ = PacketTarget{app.identity(), app.name};
+            ImGui::Text("%s  |  PID %lu", app.name.c_str(), static_cast<unsigned long>(app.pid));
+            const bool available = snapshot && std::ranges::any_of(snapshot->apps, [&](const App& current) {
+                return current.identity() == app.identity();
+            });
+            process_network_.draw(available ? ui_network_ : nullptr,
+                [&](std::uint32_t, std::int64_t, const std::string&) {
+                    packet_target_ = PacketTarget{app.identity(), app.name};
+                }, ProcessNetworkScope{app.identity(), app.first_observed});
+            return;
+        }
         if (ImGui::Button("Back to processes")) { close_details(); return; }
         const auto& app = *detail_app_;
         ImGui::SameLine();
         if (ImGui::Button("Actions")) ImGui::OpenPopup("##detail-actions");
         if (ImGui::BeginPopup("##detail-actions")) {
+            watch_menu_item(app);
             execution_menu(actionable(app) ? std::vector<App>{app} : std::vector<App>{});
             ImGui::EndPopup();
         }
         ImGui::SameLine();
-        bool watching = std::ranges::find(watched_, app.identity(), &WatchedApp::identity) != watched_.end();
+        bool watching = std::ranges::find(watched_, WatchTarget{app.identity()}, &WatchedApp::target) != watched_.end();
         ImGui::BeginDisabled(!app.creation || (!watching && watched_.size() == watch_limit));
         if (ImGui::Checkbox("Watch on Performance", &watching)) toggle_watch(app, watching);
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!app.creation);
+        if (ImGui::Button("Network")) process_network_open_ = true;
+        ImGui::SameLine();
         if (ImGui::Button("Live packets...")) packet_target_ = PacketTarget{app.identity(), app.name};
         ImGui::EndDisabled();
         ImGui::Spacing();
         if (icons_) { icons_->draw(app.path); ImGui::SameLine(); }
         heading(app.name.c_str(), 1.65f);
-        ImGui::TextDisabled("PID %lu", static_cast<unsigned long>(app.pid));
+        if (app.role && *app.role) ImGui::TextDisabled("PID %lu  |  %s", static_cast<unsigned long>(app.pid), app.role);
+        else ImGui::TextDisabled("PID %lu", static_cast<unsigned long>(app.pid));
         if (!app.path.empty()) ImGui::TextWrapped("%s", utf8(app.path).c_str());
         if (!notice_.empty()) ImGui::TextWrapped("%s", notice_.c_str());
         if (!app.creation) {
             ImGui::TextDisabled("Windows did not make this process instance available.");
             return;
         }
-        if (!snapshot || snapshot->detail.identity != app.identity()) {
+        if (!snapshot || snapshot->detail.target.identity != app.identity()) {
             ImGui::TextDisabled("Reading process metrics and threads...");
             return;
         }
@@ -1144,13 +1819,19 @@ private:
                 const ThreadIdentity identity{app.identity(), row.tid, row.creation};
                 const bool held = row.creation && !action_busy_.load() && execution_.owns_suspend(identity);
                 ImGui::PushID(static_cast<int>(row.tid));
+                ImGui::PushID(std::to_string(row.creation).c_str());
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                if (ImGui::Selectable(std::to_string(row.tid).c_str(), thread_context_ == identity,
-                                      ImGuiSelectableFlags_SpanAllColumns)) thread_context_ = identity;
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                    thread_context_ = identity;
-                    thread_menu_requested_ = true;
+                if (ImGui::Selectable(std::to_string(row.tid).c_str(), selected_thread_ == identity,
+                                      ImGuiSelectableFlags_SpanAllColumns)) selected_thread_ = identity;
+                if (ImGui::BeginPopupContextItem("##thread-actions", ImGuiPopupFlags_MouseButtonRight)) {
+                    const bool busy = action_busy_.load();
+                    if (ImGui::MenuItem("Suspend thread...", nullptr, false,
+                        !busy && actionable(app) && identity.creation_time && !held))
+                        queue_action({Action::suspend, {}, identity});
+                    if (ImGui::MenuItem("Resume thread", nullptr, false, held))
+                        queue_action({Action::resume, {}, identity});
+                    ImGui::EndPopup();
                 }
                 ImGui::TableNextColumn();
                 if (row.name.empty()) ImGui::TextDisabled(row.creation ? "Unnamed" : "Unavailable");
@@ -1165,110 +1846,67 @@ private:
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s", held ? "Suspended by TITAN" : row.creation ? "Observed" : "Query restricted");
                 ImGui::PopID();
+                ImGui::PopID();
             }
             ImGui::EndTable();
         }
-        if (thread_menu_requested_) {
-            ImGui::OpenPopup("##thread-actions");
-            thread_menu_requested_ = false;
-        }
-        if (ImGui::BeginPopup("##thread-actions")) {
-            if (thread_context_) {
-                const auto id = *thread_context_;
-                const bool busy = action_busy_.load();
-                const bool held = id.creation_time && !busy && execution_.owns_suspend(id);
-                if (ImGui::MenuItem("Suspend thread...", nullptr, false, !busy && actionable(app) && id.creation_time && !held))
-                    queue_action({Action::suspend, {}, id});
-                if (ImGui::MenuItem("Resume thread", nullptr, false, held))
-                    queue_action({Action::resume, {}, id});
-            }
-            ImGui::EndPopup();
-        }
-    }
-
-    void draw_watched_transfer(const PerformanceSnapshot& snapshot) {
-        const bool network = selected_ == 5;
-        heading(network ? "Watched process network" : "Watched process I/O", 1.28f);
-        if (watched_.empty()) {
-            ImGui::TextDisabled("Select Watch next to a process in Process activity.");
-            return;
-        }
-        if (network) {
-            ImGui::TextDisabled("Observed TCP/UDP bytes from the latest five completed seconds of live trace data.");
-            ImGui::RadioButton("Receive", &network_direction_, 0);
-            ImGui::SameLine();
-            ImGui::RadioButton("Send", &network_direction_, 1);
-            if (!ui_network_ || ui_network_->finished || ui_network_->status)
-                ImGui::TextDisabled("Start a live Balanced or Deep capture to see per-process network rates.");
-            else if (ui_network_->trace.events_lost || ui_network_->trace.buffers_lost)
-                ImGui::TextDisabled("ETW reported loss. Rates reflect the delivered records.");
-        } else {
-            ImGui::RadioButton("Physical disk", &io_direction_, 0);
-            ImGui::SameLine();
-            ImGui::RadioButton("All process I/O", &io_direction_, 1);
-            if (io_direction_)
-                ImGui::TextDisabled("Combined read and write throughput across files, devices and network I/O.");
-            else {
-                ImGui::TextDisabled("Observed physical transfers attributed through the issuing thread.");
-                if (!ui_network_ || ui_network_->finished || ui_network_->status)
-                    ImGui::TextDisabled("Start a live Balanced or Deep capture to see per-process disk transfers.");
-                else if (ui_network_->trace.events_lost || ui_network_->trace.buffers_lost)
-                    ImGui::TextDisabled("ETW reported loss. Rates reflect the delivered records.");
-            }
-        }
-        if (snapshot.samples.empty()) return;
-        const auto end = snapshot.samples.back().seconds;
-        const auto reading = [&](const ProcessPoint& point) {
-            return !network ? (io_direction_ ? point.io : point.disk) : network_direction_ ? point.tx : point.rx;
-        };
-        double high = network ? 1. : .05;
-        for (const auto& track : snapshot.watched)
-            for (const auto& point : track.points) {
-                const double amount = reading(point);
-                if (std::isfinite(amount) && point.seconds >= end - 60.) high = std::max(high, amount * 1.1);
-            }
-        ImGui::PushID(selected_);
-        if (ImPlot::BeginPlot("##watch-transfer", ImVec2(-1, ImGui::GetContentRegionAvail().y),
-                             ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
-            ImPlot::SetupAxes(nullptr, network ? "KiB/s" : "MiB/s", ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
-            ImPlot::SetupAxesLimits(-60., 0., 0., high, ImPlotCond_Always);
-            ImPlot::SetupAxisFormat(ImAxis_X1, "%.0f s");
-            ImPlot::SetupLegend(ImPlotLocation_East, ImPlotLegendFlags_Outside);
-            for (const auto& app : watched_) {
-                const auto track = std::ranges::find(snapshot.watched, app.identity, &ProcessHistory::identity);
-                if (track == snapshot.watched.end()) continue;
-                std::array<double, history_limit> times{}, values{};
-                int count{};
-                for (const auto& point : track->points) {
-                    times[count] = point.seconds - end;
-                    values[count++] = reading(point);
-                }
-                ImPlot::SetNextLineStyle(process_colors[app.color], 2.f);
-                ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 2.f, process_colors[app.color], 0,
-                                           process_colors[app.color]);
-                ImPlot::PlotLine(app.legend.c_str(), times.data(), values.data(), count);
-            }
-            ImPlot::EndPlot();
-        }
-        ImGui::PopID();
     }
 
     struct WatchedRates {
-        double disk{missing}, rx{missing}, tx{missing};
+        double rx{missing}, tx{missing};
         double disk_read{missing}, disk_write{missing}, read_iops{missing}, write_iops{missing};
     };
-    static WatchedRates observed_rates(const Snapshot* source, const WatchRequest& watch) {
-        if (!source || source->status || source->finished || source->trace.clock_type != 1 ||
-            source->trace.clock_frequency <= 0 || !watch.start ||
-            source->trace.origin <= 0) return {};
+
+    static bool has_transfer_source(const Snapshot* source) {
+        return source && !source->status && !source->finished && source->trace.clock_type == 1 &&
+            source->trace.clock_frequency > 0 && source->trace.origin > 0;
+    }
+
+    static double transfer_start(const Snapshot& source, double end, double retained_from, std::int64_t observed) {
+        const auto first = static_cast<double>(observed - source.trace.origin) /
+            static_cast<double>(source.trace.clock_frequency);
+        return std::max({end - 5., retained_from, first});
+    }
+
+    static void sample_app_network(PerformanceSnapshot& snapshot, const Snapshot* source) {
+        if (!snapshot.process_snapshot || !has_transfer_source(source)) return;
+        // A busy trace can retain only part of its last second. Use the actual
+        // trace endpoint so that interval can still provide a reading.
+        const auto end = source->last;
+        struct Traffic {
+            App& app;
+            double start;
+            double incoming{}, outgoing{};
+        };
+        std::unordered_map<DWORD, Traffic> traffic;
+        traffic.reserve(snapshot.apps.size());
+        for (auto& app : snapshot.apps) {
+            if (!app.first_observed) continue;
+            const auto start = transfer_start(*source, end, source->network_retained_from, app.first_observed);
+            if (end - start >= .25) traffic.try_emplace(app.pid, app, start);
+        }
+        for (const auto& point : source->network) {
+            const auto found = traffic.find(point.pid);
+            if (found == traffic.end()) continue;
+            auto& item = found->second;
+            if (point.raw >= item.app.first_observed && point.seconds >= item.start && point.seconds <= end)
+                (point.incoming ? item.incoming : item.outgoing) += static_cast<double>(point.bytes);
+        }
+        for (auto& [pid, item] : traffic) {
+            const auto elapsed = (end - item.start) * 1024.;
+            item.app.rx = item.incoming / elapsed;
+            item.app.tx = item.outgoing / elapsed;
+        }
+    }
+
+    static WatchedRates observed_rates(const Snapshot* source, std::int64_t start, const auto& includes) {
+        if (!has_transfer_source(source) || !start) return {};
         const double end = std::floor(source->last);
-        const auto watched_at = static_cast<double>(watch.start - source->trace.origin) /
-            static_cast<double>(source->trace.clock_frequency);
-        const auto disk_start = std::max({end - 5., source->process_disk_retained_from, watched_at});
-        const auto net_start = std::max({end - 5., source->network_retained_from, watched_at});
-        const auto belongs = [&](const auto& point, double start) {
-            return point.pid == watch.identity.pid && point.raw >= watch.start &&
-                point.seconds >= start && point.seconds < end;
+        const auto disk_start = transfer_start(*source, end, source->process_disk_retained_from, start);
+        const auto net_start = transfer_start(*source, end, source->network_retained_from, start);
+        const auto belongs = [&](const auto& point, double since) {
+            return point.seconds >= since && point.seconds < end &&
+                point.raw >= start && includes(point.pid, point.raw);
         };
         WatchedRates rates;
         if (end - disk_start >= 1.) {
@@ -1281,7 +1919,6 @@ private:
             const auto time = end - disk_start;
             rates.disk_read = read / (mib * time);
             rates.disk_write = write / (mib * time);
-            rates.disk = rates.disk_read + rates.disk_write;
             rates.read_iops = reads / time;
             rates.write_iops = writes / time;
         }
@@ -1295,53 +1932,71 @@ private:
         return rates;
     }
 
-    void sample_watches(PerformanceSnapshot& snapshot, std::vector<ProcessHistory>& histories) {
+    static WatchedRates observed_rates(const Snapshot* source, const WatchRequest& watch) {
+        return observed_rates(source, watch.start, [&](DWORD pid, std::int64_t) {
+            return pid == watch.target.identity.pid;
+        });
+    }
+
+    void sample_watches(PerformanceSnapshot& snapshot, std::vector<ProcessHistory>& histories, const Snapshot* source) {
         const auto wanted = requested_.load();
-        const auto network = network_source_.load();
         if (!wanted || wanted->empty()) { histories.clear(); return; }
         std::erase_if(histories, [&](const auto& history) {
-            return std::ranges::find(*wanted, history.identity, &WatchRequest::identity) == wanted->end();
+            return std::ranges::find(*wanted, history.target, &WatchRequest::target) == wanted->end();
         });
         for (const auto& watch : *wanted) {
-            const auto identity = watch.identity;
-            auto track = std::ranges::find(histories, identity, &ProcessHistory::identity);
-            if (track == histories.end()) track = histories.insert(histories.end(), ProcessHistory{identity, {}, false});
-            const auto found = std::ranges::find_if(snapshot.apps, [&](const App& app) {
-                return app.identity() == identity;
-            });
+            const auto target = watch.target;
+            auto track = std::ranges::find(histories, target, &ProcessHistory::target);
+            if (track == histories.end()) track = histories.insert(histories.end(), ProcessHistory{target, {}, false});
+            const auto found = std::ranges::find(snapshot.apps, target.identity, &App::identity);
             track->visible = snapshot.process_snapshot && found != snapshot.apps.end();
-            const auto rates = track->visible ? observed_rates(network.get(), watch) : WatchedRates{};
+            ProcessReadings readings;
+            WatchedRates rates;
+            if (track->visible && target.group) {
+                std::unordered_map<DWORD, std::int64_t> members;
+                for (const auto& app : snapshot.apps) {
+                    if (app.group_root != target.identity) continue;
+                    add_readings(readings, app);
+                    if (app.first_observed) members.emplace(app.pid, app.first_observed);
+                }
+                rates = observed_rates(source, watch.start, [&](DWORD pid, std::int64_t raw) {
+                    const auto member = members.find(pid);
+                    return member != members.end() && raw >= member->second;
+                });
+            } else if (track->visible) {
+                readings = *found;
+                rates = observed_rates(source, watch);
+            }
             track->points.push_back({snapshot.samples.back().seconds,
-                track->visible ? found->cpu : missing, track->visible ? found->memory : missing,
-                track->visible ? found->io : missing, rates.disk, rates.rx, rates.tx});
+                readings.cpu, readings.memory, readings.io, rates.rx, rates.tx,
+                rates.disk_read, rates.disk_write});
             if (track->points.size() > history_limit) track->points.pop_front();
         }
         snapshot.watched = histories;
     }
 
     void sample_detail(PerformanceSnapshot& snapshot, ProcessHistory& history,
-                       std::vector<ThreadSample>& threads, double interval) {
+                       std::vector<ThreadSample>& threads, double interval, const Snapshot* source) {
         const auto request = detail_request_.load();
         if (!request) {
             history = {};
             threads.clear();
             return;
         }
-        if (history.identity != request->identity) {
-            history = {request->identity, {}, false};
+        if (history.target != request->target) {
+            history = {request->target, {}, false};
             threads.clear();
         }
         const auto app = std::ranges::find_if(snapshot.apps, [&](const App& row) {
-            return row.identity() == request->identity;
+            return row.identity() == request->target.identity;
         });
         history.visible = snapshot.process_snapshot && app != snapshot.apps.end();
         if (history.visible) {
-            const auto source = network_source_.load();
-            const auto rates = observed_rates(source.get(), *request);
+            const auto rates = observed_rates(source, *request);
             history.points.push_back({snapshot.samples.back().seconds, app->cpu, app->memory, app->io,
-                rates.disk, rates.rx, rates.tx, rates.disk_read, rates.disk_write, rates.read_iops, rates.write_iops});
+                rates.rx, rates.tx, rates.disk_read, rates.disk_write, rates.read_iops, rates.write_iops});
             if (history.points.size() > history_limit) history.points.pop_front();
-            sample_threads(snapshot, request->identity, threads, interval);
+            sample_threads(snapshot, request->target.identity, threads, interval);
         }
         snapshot.detail = history;
     }
@@ -1349,9 +2004,11 @@ private:
     void run(std::stop_token stop) noexcept {
         try {
             SystemCounters counters;
+            ProcessCounterFallback fallback;
             std::unordered_map<DWORD, Timing> prior;
             std::deque<Sample> samples;
             std::vector<ProcessHistory> histories;
+            std::future<std::vector<BrowserRole>> browser_roles;
             ProcessHistory detail;
             std::vector<ThreadSample> threads;
             auto last = Clock::now();
@@ -1368,9 +2025,16 @@ private:
                 auto result = std::make_shared<PerformanceSnapshot>();
                 result->cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
                 result->samples = samples;
+                const auto source = network_source_.load();
                 result->process_snapshot = process_activity(*result, prior, interval);
-                sample_watches(*result, histories);
-                sample_detail(*result, detail, threads, interval);
+                if (result->process_snapshot) {
+                    identify_process_groups(result->apps);
+                    sample_browser_roles(*result, prior, browser_roles);
+                    fallback.sample(*result);
+                }
+                sample_app_network(*result, source.get());
+                sample_watches(*result, histories, source.get());
+                sample_detail(*result, detail, threads, interval, source.get());
                 snapshot_.store(std::move(result));
                 wait.wait_until(lock, stop, now + std::chrono::seconds(1), [] { return false; });
             }
@@ -1385,6 +2049,9 @@ private:
     std::atomic<std::shared_ptr<const Snapshot>> network_source_;
     std::shared_ptr<const Snapshot> ui_network_;
     std::shared_ptr<const PerformanceSnapshot> activity_snapshot_;
+    std::vector<ProcessGroup> process_groups_;
+    std::vector<ProcessRow> process_rows_;
+    std::vector<ProcessIdentity> expanded_process_groups_;
     std::vector<const App*> visible_;
     std::array<char, 128> search_{};
     std::string search_changed_;
@@ -1394,18 +2061,19 @@ private:
     ExecutionActions execution_;
     std::vector<ProcessIdentity> selection_;
     std::optional<ProcessIdentity> selection_anchor_;
-    std::optional<App> context_app_, detail_app_;
+    std::optional<ProcessIdentity> last_clicked_process_;
+    std::optional<App> detail_app_;
+    NetworkActivity process_network_;
     std::optional<PacketTarget> packet_target_;
-    std::optional<ThreadIdentity> thread_context_;
+    std::optional<ThreadIdentity> selected_thread_;
     std::optional<ActionRequest> pending_;
-    bool select_all_{}, context_requested_{}, confirm_requested_{}, thread_menu_requested_{};
+    bool group_processes_{true}, select_all_{}, confirm_requested_{}, process_network_open_{};
     std::optional<std::uint32_t> focused_pid_, previous_focus_, inspect_pid_;
     bool inspect_packets_{};
     std::string notice_;
     bool show_total_{true};
     int selected_{};
-    int network_direction_{};
-    int io_direction_{};
+    int disk_view_{}, network_view_{};
     std::atomic_bool action_busy_{};
     std::atomic<std::shared_ptr<const std::string>> action_result_;
     const std::shared_ptr<const std::string> action_failure_ =

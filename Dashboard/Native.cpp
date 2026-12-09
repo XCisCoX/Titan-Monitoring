@@ -312,6 +312,9 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
     class_info.lpfnWndProc = window_proc;
     class_info.hInstance = instance;
     class_info.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    class_info.hIcon = LoadIconW(instance, L"TITAN_DASHBOARD_ICON");
+    class_info.hIconSm = static_cast<HICON>(LoadImageW(instance, L"TITAN_DASHBOARD_ICON", IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     class_info.lpszClassName = window_class;
     if (!RegisterClassExW(&class_info)) {
         if (!smoke_duration.count()) {

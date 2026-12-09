@@ -229,7 +229,8 @@ static VOID TitanPacketResetQueue(ULONG Generation)
     }
 }
 
-static VOID TitanPacketRecord(UINT64 Active, const TITAN_PACKET_TUPLE *Tuple, BOOLEAN Inbound, NET_BUFFER *Buffer)
+static VOID TitanPacketRecord(UINT64 Active, const TITAN_PACKET_TUPLE *Tuple, BOOLEAN Inbound,
+                              BOOLEAN TransportHeader, NET_BUFFER *Buffer)
 {
     ULONG indicated = NET_BUFFER_DATA_LENGTH(Buffer);
     if (indicated == 0) {
@@ -245,7 +246,8 @@ static VOID TitanPacketRecord(UINT64 Active, const TITAN_PACKET_TUPLE *Tuple, BO
     record->qpc = (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
     record->sequence = ++Packets.Sequence;
     record->pid = (ULONG)Active;
-    record->flags = Inbound ? TITAN_PACKET_INBOUND : TITAN_PACKET_TRANSPORT_HEADER;
+    record->flags = (Inbound ? TITAN_PACKET_INBOUND : 0u) |
+                    (TransportHeader ? TITAN_PACKET_TRANSPORT_HEADER : 0u);
     record->indicated = indicated;
     record->captured = min(indicated, (ULONG)ReadAcquire(&Packets.SnapLength));
     record->local_port = Tuple->LocalPort;
@@ -267,7 +269,27 @@ static VOID TitanPacketRecord(UINT64 Active, const TITAN_PACKET_TUPLE *Tuple, BO
     ++Packets.Used;
 }
 
-static VOID TitanPacketCaptureList(UINT64 Active, const TITAN_PACKET_TUPLE *Tuple, BOOLEAN Inbound, NET_BUFFER_LIST *List)
+static BOOLEAN TitanPacketRetreatTcp(NET_BUFFER *Buffer, ULONG HeaderSize, const TITAN_PACKET_TUPLE *Tuple)
+{
+    if (HeaderSize < 20u || HeaderSize > 60u || HeaderSize % 4u != 0 ||
+        NET_BUFFER_DATA_OFFSET(Buffer) < HeaderSize ||
+        NdisRetreatNetBufferDataStart(Buffer, HeaderSize, 0, NULL) != NDIS_STATUS_SUCCESS) {
+        return FALSE;
+    }
+
+    UCHAR storage[20];
+    const UCHAR *header = NdisGetDataBuffer(Buffer, sizeof(storage), storage, 1, 0);
+    if (header != NULL && (ULONG)(header[12] >> 4) * 4u == HeaderSize &&
+        ((header[0] << 8) | header[1]) == Tuple->RemotePort &&
+        ((header[2] << 8) | header[3]) == Tuple->LocalPort) {
+        return TRUE;
+    }
+    NdisAdvanceNetBufferDataStart(Buffer, HeaderSize, FALSE, NULL);
+    return FALSE;
+}
+
+static VOID TitanPacketCaptureList(UINT64 Active, const TITAN_PACKET_TUPLE *Tuple, BOOLEAN Inbound,
+                                   ULONG HeaderSize, NET_BUFFER_LIST *List)
 {
     ULONG count = 0;
     while (List != NULL) {
@@ -278,7 +300,14 @@ static VOID TitanPacketCaptureList(UINT64 Active, const TITAN_PACKET_TUPLE *Tupl
                 return;
             }
             if (buffer != NULL) {
-                TitanPacketRecord(Active, Tuple, Inbound, buffer);
+                // Inbound stream packet data starts after the TCP header. Restore the
+                // original indication offset before returning control to WFP.
+                const BOOLEAN retreated = buffer == NET_BUFFER_LIST_FIRST_NB(List) &&
+                    TitanPacketRetreatTcp(buffer, HeaderSize, Tuple);
+                TitanPacketRecord(Active, Tuple, Inbound, !Inbound || retreated, buffer);
+                if (retreated) {
+                    NdisAdvanceNetBufferDataStart(buffer, HeaderSize, FALSE, NULL);
+                }
                 buffer = NET_BUFFER_NEXT_NB(buffer);
             }
             ++count;
@@ -366,7 +395,11 @@ static VOID TitanPacketInspect(const FWPS_INCOMING_VALUES0 *Values, const FWPS_I
         return;
     }
     if ((UINT64)ReadAcquire64(&Packets.ActiveTarget) == Active && (UINT64)ReadAcquire64(bucketEpoch) == epoch) {
-        TitanPacketCaptureList(Active, &tuple, direction->uint32 == FWP_DIRECTION_INBOUND, LayerData);
+        const BOOLEAN inbound = direction->uint32 == FWP_DIRECTION_INBOUND;
+        const ULONG headerSize = inbound && tuple.Protocol == 6 &&
+            FWPS_IS_METADATA_FIELD_PRESENT(Metadata, FWPS_METADATA_FIELD_TRANSPORT_HEADER_SIZE)
+            ? Metadata->transportHeaderSize : 0;
+        TitanPacketCaptureList(Active, &tuple, inbound, headerSize, LayerData);
     }
     TitanReleaseGate(&Packets.QueueGate);
 }

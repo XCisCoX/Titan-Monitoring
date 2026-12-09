@@ -72,8 +72,11 @@ void shaded_rate(double bytes, double interval, const ImVec4& color) {
 
 class NetworkActivity::Impl {
 public:
-    void draw(std::shared_ptr<const Snapshot> snapshot, const Inspect& inspect) {
-        if (snapshot != last_) {
+    void draw(std::shared_ptr<const Snapshot> snapshot, const Inspect& inspect,
+              std::optional<ProcessNetworkScope> process) {
+        if (process != process_) search_.fill(0);
+        if (snapshot != last_ || process != process_) {
+            process_ = process;
             refresh(snapshot.get());
             last_ = std::move(snapshot);
         }
@@ -81,7 +84,8 @@ public:
         ImGui::TextUnformatted("Network activity");
         ImGui::SetWindowFontScale(1.f);
         if (!last_) {
-            ImGui::TextDisabled("Start a live Balanced capture to see application traffic.");
+            ImGui::TextDisabled(process_ ? "Live network readings are unavailable for this process instance." :
+                "Start a live Balanced capture to see application traffic.");
             return;
         }
         if (last_->status) {
@@ -148,10 +152,11 @@ public:
                 ImGui::PushID(std::to_string(app.generation).c_str());
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                const bool expanded = ImGui::TreeNodeEx("application", ImGuiTreeNodeFlags_SpanAvailWidth,
+                const bool expanded = ImGui::TreeNodeEx("application",
+                    ImGuiTreeNodeFlags_SpanAllColumns | ImGuiTreeNodeFlags_NoTreePushOnOpen,
                     "%s", app.name.c_str());
                 if (!app.path.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", app.path.c_str());
-                if (ImGui::BeginPopupContextItem("PacketCapture")) {
+                if (ImGui::BeginPopupContextItem("PacketCapture", ImGuiPopupFlags_MouseButtonRight)) {
                     if (ImGui::MenuItem("Live packets...", nullptr, false,
                         !last_->finished && app.pid != unknown_id && app.generation > 0)) {
                         inspect(app.pid, app.generation, app.name);
@@ -174,7 +179,6 @@ public:
                         ImGui::TableNextColumn(); shaded_rate(flow.traffic.rx, elapsed_, receive_color);
                         ImGui::TableNextColumn(); shaded_rate(flow.traffic.tx, elapsed_, send_color);
                     }
-                    ImGui::TreePop();
                 }
                 ImGui::PopID();
                 ImGui::PopID();
@@ -221,6 +225,8 @@ private:
         std::map<AppKey,Group> groups;
         std::array<Traffic, chart_seconds> trend{};
         for (const auto& point : snapshot->network) {
+            if (process_ && (snapshot->trace.clock_type != 1 || point.pid != process_->identity.pid ||
+                             point.raw < process_->first_observed)) continue;
             if (point.seconds >= std::max(retained,end-chart_seconds) && point.seconds < end) {
                 const auto index = static_cast<int>(std::floor(point.seconds) - (end - chart_seconds));
                 if (index >= 0 && index < chart_seconds) trend[index].add(point);
@@ -258,6 +264,7 @@ private:
     }
 
     std::shared_ptr<const Snapshot> last_;
+    std::optional<ProcessNetworkScope> process_;
     std::vector<Application> apps_;
     Traffic total_;
     std::array<double, chart_seconds> times_{}, rx_{}, tx_{};
@@ -267,8 +274,9 @@ private:
 
 NetworkActivity::NetworkActivity() : impl_(std::make_unique<Impl>()) {}
 NetworkActivity::~NetworkActivity() = default;
-void NetworkActivity::draw(std::shared_ptr<const Snapshot> snapshot, const Inspect& inspect) {
-    impl_->draw(std::move(snapshot), inspect);
+void NetworkActivity::draw(std::shared_ptr<const Snapshot> snapshot, const Inspect& inspect,
+                           std::optional<ProcessNetworkScope> process) {
+    impl_->draw(std::move(snapshot), inspect, process);
 }
 }
 

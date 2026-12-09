@@ -24,12 +24,14 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <locale>
 #include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -65,7 +67,8 @@ struct View {
     View(std::uint32_t key, std::string label, TraceOptions options, std::wstring archive)
         : key(key), label(std::move(label)), offline(!options.input.empty() || !archive.empty()),
           network_source(!offline && options.system && options.mode != TraceOptions::Mode::lightweight),
-          recording(utf8(options.recording)), session(std::move(options), std::move(archive)) {
+          recording(utf8(options.recording)), local_driver_trace(!offline && !options.service_feed),
+          session(std::move(options), std::move(archive)) {
         tracks.fill(true);
     }
 
@@ -134,6 +137,7 @@ struct View {
     bool offline;
     bool network_source;
     std::string recording;
+    bool local_driver_trace{};
     Session session;
     std::shared_ptr<const Snapshot> data;
     std::array<Points, track_count> points;
@@ -366,8 +370,8 @@ public:
     }
     bool drivers_ready() const {
         const auto live = network_snapshot();
-        return live && !live->drivers.empty() && live->samples_in_driver_window &&
-            std::ranges::any_of(live->drivers, [](const auto& image) { return image.samples != 0; });
+        return live && !live->driver_profile.drivers.empty() && live->driver_profile.delivered_samples &&
+            std::ranges::any_of(live->driver_profile.drivers, [](const auto& image) { return image.samples != 0; });
     }
     bool watched_transfers_ready() const { return performance_.watched_transfers_ready(); }
     bool process_detail_ready() const { return performance_.detail_ready(); }
@@ -413,10 +417,19 @@ public:
         constexpr auto workspace_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoNavFocus;
         ImGui::Begin("##TITANWorkspace", nullptr, workspace_flags);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(accent, "TITAN");
+        const auto mark = ImGui::GetCursorScreenPos();
+        const auto size = ImGui::GetFrameHeight();
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(mark, {mark.x + size, mark.y + size}, IM_COL32(33, 109, 102, 255), size * .22f);
+        const auto foreground = IM_COL32(236, 252, 248, 255);
+        draw->AddRectFilled({mark.x + size * .24f, mark.y + size * .26f},
+                            {mark.x + size * .76f, mark.y + size * .40f}, foreground, size * .04f);
+        draw->AddRectFilled({mark.x + size * .43f, mark.y + size * .4f},
+                            {mark.x + size * .57f, mark.y + size * .75f}, foreground);
+        ImGui::Dummy({size, size});
         ImGui::SameLine();
-        ImGui::TextUnformatted("Kernel Observatory");
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("TITAN Kernel Observatory");
         constexpr const char* pages[] = {"Performance", "Process activity", "Network activity", "Trace", "Drivers"};
         for (int i = 0; i < std::size(pages); ++i) {
             ImGui::SameLine(0, i == 0 ? 28.f : 7.f);
@@ -430,9 +443,15 @@ public:
                 page_ = i;
             }
         }
-        const float right = ImGui::GetWindowWidth() - 115.f;
-        if (ImGui::GetItemRectMax().x < ImGui::GetWindowPos().x + right) ImGui::SameLine(right);
-        if (ImGui::Checkbox("Dark theme", &dark_)) theme_changed_ = true;
+        const auto* theme = dark_ ? "Light theme" : "Dark theme";
+        const auto theme_width = ImGui::CalcTextSize(theme).x + 2 * ImGui::GetStyle().FramePadding.x;
+        const auto right = ImGui::GetWindowContentRegionMax().x - theme_width;
+        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x <= ImGui::GetWindowPos().x + right)
+            ImGui::SameLine(right);
+        if (ImGui::Button(theme)) {
+            dark_ = !dark_;
+            theme_changed_ = true;
+        }
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -468,8 +487,8 @@ public:
                 auto drivers = live;
                 const auto* active = active_view();
                 const bool offline = active && active->offline;
-                if (offline) drivers = active->session.snapshot();
-                draw_drivers(drivers.get(), !offline && drivers && !drivers->finished && !drivers->status);
+                if (offline || (active && active->local_driver_trace)) drivers = active->session.snapshot();
+                draw_drivers(owner, drivers.get(), offline);
             }
             ImGui::End();
             return;
@@ -550,22 +569,123 @@ private:
         packet_notice_.clear();
     }
 
-    void draw_drivers(const Snapshot* snapshot, bool live_context) {
+    void refresh_driver_services() {
+        using namespace std::chrono;
+        if (driver_services_request_.valid() &&
+            driver_services_request_.wait_for(seconds(0)) == std::future_status::ready) {
+            try {
+                driver_services_ = driver_services_request_.get();
+            } catch (const std::exception&) {
+                driver_services_.clear();
+            }
+        }
+        const auto now = steady_clock::now();
+        if (driver_services_request_.valid() || now < next_driver_services_refresh_) return;
+        next_driver_services_refresh_ = now + seconds(5);
+        try {
+            driver_services_request_ = std::async(std::launch::async, running_driver_services);
+        } catch (const std::exception&) {
+            driver_services_.clear();
+        }
+    }
+
+    void driver_capture_controls(HWND owner, bool offline) {
+        auto* active = active_view();
+        if (offline || !ImGui::TreeNode("Driver capture and refresh")) return;
+        constexpr std::array rates{"250 ms", "500 ms", "1 second", "5 seconds"};
+        constexpr std::array<unsigned, 4> intervals{250, 500, 1000, 5000};
+        ImGui::SetNextItemWidth(130);
+        if (ImGui::Combo("UI refresh", &driver_refresh_, rates.data(), static_cast<int>(rates.size())))
+            for (auto& view : views_) view->session.set_refresh_interval(intervals[driver_refresh_]);
+        const bool running = active && active->local_driver_trace && !active->session.snapshot()->finished;
+        if (running) {
+            if (ImGui::Button("Stop profiling")) active->session.stop();
+        } else {
+            constexpr std::array modes{"Lightweight", "Balanced", "Deep", "Custom"};
+            ImGui::SetNextItemWidth(130);
+            ImGui::Combo("Profile", &driver_mode_, modes.data(), static_cast<int>(modes.size()));
+            if (driver_mode_ == 3) {
+                ImGui::Checkbox("CPU samples", &driver_collectors_.cpu);
+                ImGui::SameLine(); ImGui::Checkbox("Scheduler", &driver_collectors_.scheduler);
+                ImGui::SameLine(); ImGui::Checkbox("Interrupts", &driver_collectors_.interrupts);
+                ImGui::Checkbox("Disk ETW", &driver_collectors_.disk);
+                ImGui::SameLine(); ImGui::Checkbox("File ETW", &driver_collectors_.files);
+                ImGui::SameLine(); ImGui::Checkbox("Network ETW", &driver_collectors_.network);
+                ImGui::Checkbox("Virtual memory ETW", &driver_collectors_.virtual_memory);
+                ImGui::SameLine(); ImGui::Checkbox("Registry ETW", &driver_collectors_.registry);
+                ImGui::SetNextItemWidth(130);
+                ImGui::SliderInt("ETW buffer (KiB)", &driver_buffer_kb_, 16, 256);
+                ImGui::SetNextItemWidth(130);
+                ImGui::SliderInt("Maximum ETW buffers", &driver_buffer_count_, 8, 1024);
+            }
+            ImGui::BeginDisabled(driver_mode_ == 0 || driver_mode_ == 2 ||
+                (driver_mode_ == 3 && !driver_collectors_.cpu));
+            ImGui::Checkbox("CPU stacks", &driver_stacks_);
+            ImGui::EndDisabled();
+            ImGui::SameLine(); ImGui::Checkbox("Pool tracing", &driver_pool_);
+            ImGui::SameLine(); ImGui::Checkbox("IRP dispatch tracing", &driver_irp_);
+            const auto start = [&](std::wstring recording) {
+                if (!has_space()) return;
+                TraceOptions options;
+                options.mode = driver_mode_ == 0 ? TraceOptions::Mode::lightweight :
+                    driver_mode_ == 2 ? TraceOptions::Mode::deep :
+                    driver_mode_ == 3 ? TraceOptions::Mode::custom : TraceOptions::Mode::balanced;
+                options.custom = driver_collectors_;
+                options.buffer_kb = driver_mode_ == 3 ? driver_buffer_kb_ : 64;
+                options.max_buffers = driver_mode_ == 3 ? driver_buffer_count_ : 256;
+                options.stack_sampling = driver_mode_ == 2 || (driver_stacks_ && driver_mode_ != 0 &&
+                    (driver_mode_ != 3 || driver_collectors_.cpu));
+                options.pool_tracing = driver_pool_;
+                options.driver_io = driver_irp_;
+                options.recording = std::move(recording);
+                add("Driver profiling", std::move(options));
+                if (active_view()) active_view()->session.set_refresh_interval(intervals[driver_refresh_]);
+            };
+            if (ImGui::Button("Start local profiling")) { start({}); ImGui::TreePop(); return; }
+            ImGui::SameLine();
+            if (ImGui::Button("Record profiling ETL…")) {
+                if (auto path = choose_file(owner, FileDialog::record_trace)) start(std::move(*path));
+                ImGui::TreePop();
+                return;
+            }
+            ImGui::TextDisabled("Local profiling requires Windows ETW permissions. Boot ETLs can be opened from Trace.");
+        }
+        ImGui::TreePop();
+    }
+
+    void draw_drivers(HWND owner, const Snapshot* snapshot, bool offline) {
         const auto base = [](std::string_view path) { return path.substr(path.find_last_of("/\\") + 1); };
-        if (snapshot && inspect_driver_) {
-            const auto found = std::ranges::find_if(snapshot->drivers, [&](const auto& driver) {
+        const bool trace_available = snapshot && (!snapshot->status || snapshot->status == ERROR_CANCELLED);
+        const bool using_services = !offline && (!trace_available || snapshot->driver_profile.drivers.empty());
+        const bool live_actions = !offline && (using_services || (!snapshot->finished && !snapshot->status));
+        if (offline && selected_driver_from_service_) selected_driver_.reset();
+        if (using_services || (selected_driver_ && selected_driver_from_service_)) refresh_driver_services();
+
+        static const Snapshot no_trace;
+        const auto& trace = trace_available ? *snapshot : no_trace;
+        const auto& inventory = using_services ? driver_services_ : trace.driver_profile.drivers;
+        const auto select = [&](const DriverUsage& driver) {
+            selected_driver_ = driver.path;
+            selected_driver_from_service_ = using_services;
+        };
+        if (inspect_driver_) {
+            const auto found = std::ranges::find_if(inventory, [&](const auto& driver) {
                 return base(driver.path) == *inspect_driver_ || driver.path == *inspect_driver_;
             });
-            if (found != snapshot->drivers.end()) {
-                selected_driver_ = found->path;
+            if (found != inventory.end()) {
+                select(*found);
                 inspect_driver_.reset();
             }
         }
-        if (selected_driver_ && snapshot) {
+        if (selected_driver_) {
+            const bool check_unload = std::exchange(check_driver_unload_, false);
             if (ImGui::Button("Back to drivers")) { selected_driver_.reset(); return; }
-            const auto driver = std::ranges::find(snapshot->drivers, *selected_driver_, &DriverUsage::path);
-            if (driver != snapshot->drivers.end()) {
-                draw_driver_details(*snapshot, *driver, dark_, live_context);
+            const auto& source = selected_driver_from_service_ ? driver_services_ : trace.driver_profile.drivers;
+            const auto driver = std::ranges::find(source, *selected_driver_, &DriverUsage::path);
+            if (driver != source.end()) {
+                if (selected_driver_from_service_) ImGui::TextDisabled("Running Windows driver service");
+                draw_driver_details(selected_driver_from_service_ ? no_trace : trace, *driver, dark_,
+                    live_actions || selected_driver_from_service_, check_unload);
             } else {
                 ImGui::TextWrapped("%s", selected_driver_->c_str());
                 ImGui::TextDisabled("This driver is no longer in the current inventory.");
@@ -575,56 +695,105 @@ private:
         ImGui::SetWindowFontScale(1.65f);
         ImGui::TextUnformatted("Kernel drivers");
         ImGui::SetWindowFontScale(1.f);
-        ImGui::TextDisabled("Kernel images observed in the trace and their share of CPU samples");
-        if (!snapshot) {
-            if (ImGui::Button("Start live capture")) start_live();
-            return;
-        }
-        if (snapshot->status != ERROR_SUCCESS && snapshot->status != ERROR_CANCELLED) {
+        ImGui::TextDisabled("%s", using_services ? "Running Windows driver services" : "Kernel images observed in the trace");
+        if (snapshot && !trace_available)
             ImGui::TextWrapped("Capture failed. %s", utf8(windows_error(snapshot->status)).c_str());
-            if (ImGui::Button("Start live capture")) start_live();
-            return;
-        }
+        if (!offline && (!snapshot || snapshot->finished) && ImGui::Button("Start live capture")) start_live();
+        driver_capture_controls(owner, offline);
         ImGui::SetNextItemWidth(340);
         ImGui::InputTextWithHint("##driver-search", "Search driver image or path", driver_search_.data(), driver_search_.size());
         ImGui::SameLine();
-        if (snapshot->driver_window_seconds)
-            ImGui::TextDisabled("%zu images · %.0f s window · %llu total CPU samples", snapshot->drivers.size(),
-                snapshot->driver_window_seconds, static_cast<unsigned long long>(snapshot->samples_in_driver_window));
-        if (snapshot->trace.events_lost || snapshot->trace.buffers_lost)
-            ImGui::TextDisabled("ETW reported loss. Usage reflects the delivered samples.");
-        if (snapshot->drivers.empty()) {
-            ImGui::TextDisabled("Waiting for kernel image inventory.");
+        if (using_services)
+            ImGui::TextDisabled("%zu images", inventory.size());
+        else if (trace.driver_profile.window_seconds)
+            ImGui::TextDisabled("%zu images · %.0f s window · %llu total CPU samples", inventory.size(),
+                trace.driver_profile.window_seconds, static_cast<unsigned long long>(trace.driver_profile.delivered_samples));
+        if (trace.driver_profile.partial)
+            ImGui::TextDisabled("Trace or correlation loss. Values cover delivered and attributable records.");
+        if (inventory.empty()) {
+            if (using_services)
+                ImGui::TextDisabled(driver_services_request_.valid() ? "Reading running driver services..." :
+                                    "No running driver services are available.");
+            else if (trace_available)
+                ImGui::TextDisabled("The trace has no kernel image inventory.");
             return;
         }
-        ImGui::TextDisabled("DPC and ISR time requires a capture that delivers interrupt events.");
+        if (using_services)
+            ImGui::TextDisabled("CPU and interrupt usage require a trace with kernel image records.");
+        const auto samples_total = using_services ? 0 : trace.driver_profile.delivered_samples;
+        ImGui::Checkbox("Loaded only", &only_loaded_drivers_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Compare selected", &compare_drivers_);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu selected · Ctrl-click to select", driver_selection_.size());
         const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable |
-                           ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp;
-        if (!ImGui::BeginTable("Drivers", 5, flags, ImVec2(-1, -1))) return;
+                           ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
+                           ImGuiTableFlags_Hideable | ImGuiTableFlags_Reorderable;
+        if (!ImGui::BeginTable("Driver profile table", 15, flags, ImVec2(-1, -1))) return;
         ImGui::TableSetupColumn("Image", 0, 1.65f);
+        ImGui::TableSetupColumn("Status", 0, .8f);
+        ImGui::TableSetupColumn("CPU capacity", ImGuiTableColumnFlags_PreferSortDescending, .9f);
         ImGui::TableSetupColumn("Sample share", ImGuiTableColumnFlags_PreferSortDescending, .9f);
         ImGui::TableSetupColumn("Samples", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending, .65f);
-        ImGui::TableSetupColumn("DPC / ISR (ms)", ImGuiTableColumnFlags_PreferSortDescending, 1.f);
-        ImGui::TableSetupColumn("Image path", 0, 2.8f);
+        constexpr auto optional_column = ImGuiTableColumnFlags_DefaultHide | ImGuiTableColumnFlags_PreferSortDescending;
+        ImGui::TableSetupColumn("CPU time (s)", optional_column);
+        ImGui::TableSetupColumn("Paged pool (B)", optional_column);
+        ImGui::TableSetupColumn("Nonpaged pool (B)", optional_column);
+        ImGui::TableSetupColumn("Peak pool (B)", optional_column);
+        ImGui::TableSetupColumn("DPC (ms)", ImGuiTableColumnFlags_PreferSortDescending, .8f);
+        ImGui::TableSetupColumn("ISR (ms)", ImGuiTableColumnFlags_PreferSortDescending, .8f);
+        ImGui::TableSetupColumn("DPC P99 (us)", optional_column);
+        ImGui::TableSetupColumn("Thread IDs", optional_column);
+        ImGui::TableSetupColumn("Trace coverage", ImGuiTableColumnFlags_DefaultHide | ImGuiTableColumnFlags_NoSort);
+        ImGui::TableSetupColumn("Image path", 0, 2.1f);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
         std::vector<const DriverUsage*> rows;
-        for (const auto& driver : snapshot->drivers)
+        for (const auto& driver : inventory) {
+            if (only_loaded_drivers_ && !using_services && !driver.active) continue;
+            if (compare_drivers_ && !driver_selection_.contains(driver.path)) continue;
             if (matches(driver.path, driver_search_.data())) rows.push_back(&driver);
+        }
+        if (rows.empty()) {
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("No matching drivers");
+        }
         const auto* sort = ImGui::TableGetSortSpecs();
-        const auto column = sort && sort->SpecsCount ? sort->Specs[0].ColumnIndex : 2;
+        const auto column = sort && sort->SpecsCount ? sort->Specs[0].ColumnIndex : 4;
         const bool ascending = sort && sort->SpecsCount && sort->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+        const auto status = [&](const DriverUsage& driver) {
+            if (using_services || driver.active) return "Loaded";
+            if (driver.lifecycle_uncertain) return "Uncertain";
+            return driver.image && driver.image->unload_seconds ? "Unloaded" : "Unavailable";
+        };
+        const auto usage = [&](const DriverUsage& driver, int index) -> std::optional<double> {
+            const bool sampled = samples_total && (driver.samples || driver.active);
+            switch (index) {
+            case 2: return driver.current_capacity;
+            case 3: return sampled ? std::optional(100. * driver.samples / samples_total) : std::nullopt;
+            case 4: return sampled ? std::optional(double(driver.samples)) : std::nullopt;
+            case 5: return driver.estimated_cpu_seconds;
+            case 6: return driver.pool.allocations ? std::optional(double(driver.pool.paged)) : std::nullopt;
+            case 7: return driver.pool.allocations ? std::optional(double(driver.pool.nonpaged)) : std::nullopt;
+            case 8: return driver.pool.allocations ? std::optional(double(driver.pool.peak)) : std::nullopt;
+            case 9: return driver.dpc_seconds > 0 ? std::optional(1000. * driver.dpc_seconds) : std::nullopt;
+            case 10: return driver.isr_seconds > 0 ? std::optional(1000. * driver.isr_seconds) : std::nullopt;
+            case 11: return driver.dpc.recent ? std::optional(1e6 * driver.dpc.recent->p99) : std::nullopt;
+            case 12: return driver.sampled_threads ? std::optional(double(driver.sampled_threads)) : std::nullopt;
+            default: return {};
+            }
+        };
         std::ranges::sort(rows, [&](const auto* a, const auto* b) {
             if (column == 0 && base(a->path) != base(b->path))
                 return ascending ? base(a->path) < base(b->path) : base(a->path) > base(b->path);
-            if (column == 1 || column == 2) {
-                if (a->samples != b->samples) return ascending ? a->samples < b->samples : a->samples > b->samples;
+            if (column == 1) {
+                const int order = std::string_view(status(*a)).compare(status(*b));
+                if (order) return ascending ? order < 0 : order > 0;
             }
-            if (column == 3) {
-                const auto left = a->dpc_seconds + a->isr_seconds, right = b->dpc_seconds + b->isr_seconds;
-                if (left != right) return ascending ? left < right : left > right;
-            }
-            if (column == 4 && !ascending) return a->path > b->path;
+            const auto left = usage(*a, column), right = usage(*b, column);
+            if (left.has_value() != right.has_value()) return left.has_value();
+            if (left != right) return ascending ? left < right : left > right;
+            if (column == 14 && !ascending) return a->path > b->path;
             return a->path < b->path;
         });
         ImGuiListClipper clipper;
@@ -637,26 +806,36 @@ private:
             ImGui::PushID(driver.path.c_str());
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) selected_driver_ = driver.path;
-            if (ImGui::BeginPopupContextItem("##driver-actions")) {
-                if (ImGui::MenuItem("Driver details")) selected_driver_ = driver.path;
+            bool selected = driver_selection_.contains(driver.path);
+            const auto toggle = [&] {
+                if (selected) driver_selection_.erase(driver.path);
+                else if (driver_selection_.size() < 32) driver_selection_.insert(driver.path);
+            };
+            if (ImGui::Selectable(label.c_str(), selected, ImGuiSelectableFlags_SpanAllColumns)) {
+                if (ImGui::GetIO().KeyCtrl) toggle();
+                else select(driver);
+            }
+            if (ImGui::BeginPopupContextItem("##driver-actions", ImGuiPopupFlags_MouseButtonRight)) {
+                if (ImGui::MenuItem("Driver details")) select(driver);
+                if (ImGui::MenuItem(selected ? "Remove from comparison" : "Select for comparison")) toggle();
+                if (ImGui::MenuItem("Unload driver...", nullptr, false, live_actions)) {
+                    select(driver);
+                    check_driver_unload_ = true;
+                }
                 ImGui::EndPopup();
             }
-            ImGui::TableNextColumn();
-            if (snapshot->samples_in_driver_window) {
-                const double share = 100. * static_cast<double>(driver.samples) /
-                    static_cast<double>(snapshot->samples_in_driver_window);
-                if (share > 0) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,
-                    ImGui::ColorConvertFloat4ToU32({.37f,.50f,.80f,static_cast<float>(std::min(.28, .06 + share / 60.))}));
-                ImGui::Text("%.2f%%", share);
-            } else ImGui::TextDisabled("Unavailable");
-            ImGui::TableNextColumn();
-            if (snapshot->samples_in_driver_window) ImGui::Text("%llu", static_cast<unsigned long long>(driver.samples));
-            else ImGui::TextDisabled("-");
-            ImGui::TableNextColumn();
-            if (snapshot->interrupt_coverage) ImGui::Text("%.2f / %.2f", driver.dpc_seconds * 1000., driver.isr_seconds * 1000.);
-            else ImGui::TextDisabled("-");
-            ImGui::TableNextColumn(); ImGui::TextUnformatted(driver.path.c_str());
+            if (ImGui::TableSetColumnIndex(1)) ImGui::TextUnformatted(status(driver));
+            for (int metric = 2; metric <= 12; ++metric) {
+                if (!ImGui::TableSetColumnIndex(metric)) continue;
+                if (const auto value = usage(driver, metric)) {
+                    if (metric == 2 || metric == 3) ImGui::Text("%.2f%%", *value);
+                    else if (metric == 4 || (metric >= 6 && metric <= 8) || metric == 12) ImGui::Text("%.0f", *value);
+                    else ImGui::Text("%.3f", *value);
+                } else ImGui::TextDisabled("Unavailable");
+            }
+            if (ImGui::TableSetColumnIndex(13))
+                ImGui::TextUnformatted(using_services ? "SCM" : (trace.driver_profile.partial ? "Partial ETW" : "ETW"));
+            if (ImGui::TableSetColumnIndex(14)) ImGui::TextUnformatted(driver.path.c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", driver.path.c_str());
             ImGui::PopID();
         }
@@ -1219,7 +1398,16 @@ private:
     Performance performance_;
     NetworkActivity network_;
     std::array<char, 128> driver_search_{};
+    std::set<std::string> driver_selection_;
+    bool only_loaded_drivers_{}, compare_drivers_{}, driver_stacks_{}, driver_pool_{}, driver_irp_{};
+    int driver_mode_{1}, driver_refresh_{1};
+    int driver_buffer_kb_{64}, driver_buffer_count_{256};
+    TraceOptions::CustomCollectors driver_collectors_;
     std::optional<std::string> selected_driver_, inspect_driver_;
+    std::vector<DriverUsage> driver_services_;
+    std::future<std::vector<DriverUsage>> driver_services_request_;
+    std::chrono::steady_clock::time_point next_driver_services_refresh_{};
+    bool check_driver_unload_{}, selected_driver_from_service_{};
     PacketInspector packets_;
     bool packet_panel_{};
     int initial_packet_seconds_{};

@@ -24,15 +24,20 @@ target_include_directories(titan_dashboard_gui SYSTEM PUBLIC
 target_compile_definitions(titan_dashboard_gui PUBLIC ImDrawIdx=unsigned\ int)
 target_link_libraries(titan_dashboard_gui PUBLIC d3d11 dxgi d3dcompiler dwmapi)
 
+enable_language(RC)
+add_library(titan_dashboard_icon OBJECT TitanDashboard.rc)
+set_source_files_properties(TitanDashboard.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/TitanDashboard.ico")
 add_executable(TitanDashboard WIN32 Dashboard.cpp Native.cpp Session.cpp Performance.cpp ProcessActions.cpp
-    ExecutionActions.cpp ProcessIcons.cpp DriverDetails.cpp NetworkActivity.cpp TraceOverview.cpp
+    ExecutionActions.cpp ProcessIcons.cpp DriverDetails.cpp DriverIdentity.cpp DriverProfileView.cpp NetworkActivity.cpp TraceOverview.cpp
     PacketDecode.cpp PacketFile.cpp PacketInspector.cpp PacketTcp.cpp
-    TlsCrypto.cpp TlsRecords.cpp WfpCapture.cpp)
+    TlsCrypto.cpp TlsRecords.cpp WfpCapture.cpp $<TARGET_OBJECTS:titan_dashboard_icon>)
 target_compile_features(TitanDashboard PRIVATE cxx_std_23)
 target_compile_definitions(TitanDashboard PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(TitanDashboard PRIVATE "${PROJECT_SOURCE_DIR}")
 target_link_libraries(TitanDashboard PRIVATE titan_correlation titan_storage titan_dashboard_gui
-    comdlg32 shell32 ole32 pdh iphlpapi advapi32 gdi32 ws2_32 uuid bcrypt)
+    comdlg32 shell32 ole32 oleaut32 wbemuuid pdh iphlpapi advapi32 gdi32 ws2_32 uuid bcrypt
+    wintrust crypt32 version titan_symbols)
 if(MINGW)
     target_link_options(TitanDashboard PRIVATE -municode)
 endif()

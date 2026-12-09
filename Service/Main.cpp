@@ -117,6 +117,18 @@ public:
                 TITAN_EVENT("Driver category configuration failed");
                 return;
             }
+            request.arg = 0;
+            TITAN_DRIVER_TIMING timing{};
+            if (DeviceIoControl(handle_, TITAN_IOCTL_TIMING, &request, sizeof(request),
+                    &timing, sizeof(timing), &bytes, nullptr) && bytes == sizeof(timing) &&
+                timing.version == TITAN_DRIVER_VERSION && timing.size == sizeof(timing) &&
+                timing.qpc_frequency == response.qpc_frequency && timing.ready_qpc >= timing.entry_qpc &&
+                timing.ready_qpc <= response.qpc_now) {
+                TITAN_COUNTER("Monitor driver entry QPC", timing.entry_qpc);
+                TITAN_COUNTER("Monitor driver ready QPC", timing.ready_qpc);
+                TITAN_COUNTER("Monitor driver initialization ticks", timing.ready_qpc - timing.entry_qpc);
+                TITAN_COUNTER("Monitor lifecycle buffer bytes", timing.lifecycle_buffer_bytes);
+            }
         }
         TITAN_COUNTER("Driver available category mask", response.available_mask);
         TITAN_COUNTER("Driver queued records", response.queued);
@@ -163,6 +175,8 @@ private:
                 ++forward_failed_;
         }
         TITAN_COUNTER("Driver forwarding failures", forward_failed_);
+        forwarded_bytes_ += bytes;
+        TITAN_COUNTER("Driver cumulative batch bytes", forwarded_bytes_);
         return h.count == TITAN_DRIVER_MAX_BATCH;
     }
 
@@ -170,6 +184,7 @@ private:
     REGHANDLE registration_{};
     Batch batch_{};
     std::uint64_t forward_failed_{};
+    std::uint64_t forwarded_bytes_{};
 };
 
 DWORD run_service() {

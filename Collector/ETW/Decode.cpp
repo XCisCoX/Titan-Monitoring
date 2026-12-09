@@ -131,6 +131,12 @@ const char* kind_name(Kind kind) noexcept {
     case Kind::custom: return "Provider event";
     case Kind::stack: return "Stack walk";
     case Kind::loss: return "ETW loss marker";
+    case Kind::profile_interval: return "CPU sample interval";
+    case Kind::pool_allocate: return "Pool allocation";
+    case Kind::pool_free: return "Pool free";
+    case Kind::irp_call: return "IRP dispatch";
+    case Kind::irp_return: return "IRP dispatch return";
+    case Kind::pmc_sample: return "Hardware counter sample";
     case Kind::driver: return "TitanMonitor callback";
     default: return "Unknown";
     }
@@ -141,6 +147,7 @@ const char* record_quality(const Event& event) noexcept {
     case Kind::unknown: return "UNAVAILABLE";
     case Kind::sample:
     case Kind::stack: return "SAMPLED";
+    case Kind::pmc_sample: return "SAMPLED";
     case Kind::file:
     case Kind::registry:
     case Kind::network:
@@ -255,10 +262,46 @@ bool decode(EVENT_RECORD& record, Event& event) {
         if (!pointer(data, 0, wide, event.address) || !read(data, ptr_size, event.tid)) return false;
         event.pid = unknown_id;
         event.kind = Kind::sample;
+    } else if (provider == performance_provider && op == 47 && event.version == 2) {
+        if (!pointer(data, 0, wide, event.address) || !read(data, ptr_size, event.tid) ||
+            !read(data, ptr_size + 4, event.id) || data.size() < ptr_size + 8) return false;
+        event.pid = unknown_id;
+        event.kind = Kind::pmc_sample;
+    } else if (provider == performance_provider && op >= 72 && op <= 74 && event.version == 2) {
+        std::uint32_t source{}, interval{};
+        if (!read(data, 0, source) || !read(data, 4, interval) || data.size() < 12) return false;
+        if (source == 0) {
+            event.kind = Kind::profile_interval;
+            event.has_value = true;
+            event.value = op == 74 ? 0 : interval;
+        }
     } else if (provider == performance_provider && op >= 66 && op <= 69 && event.version == 2) {
         if (!read(data, 0, event.related_raw) || !pointer(data, 8, wide, event.address)) return false;
         event.pid = event.tid = unknown_id;
         event.kind = op == 67 ? Kind::isr : Kind::dpc;
+    } else if (provider == pool_provider && op >= 32 && op <= 35 && event.version == 2) {
+        if (!read(data, 0, event.source_flags) || !read(data, 4, event.peer) ||
+            !pointer(data, 8, wide, event.value) ||
+            !pointer(data, 8 + ptr_size, wide, event.address) ||
+            data.size() < 8 + 2 * ptr_size + ((op % 2) ? 4 : 0)) return false;
+        event.kind = op < 34 ? Kind::pool_allocate : Kind::pool_free;
+        event.has_value = true;
+    } else if (provider == disk && (op == 34 || op == 35) && event.version >= 2 && event.version <= 3) {
+        std::uint32_t match{};
+        if (op == 34) {
+            std::uint32_t major{};
+            if (!read(data, 0, major) || major > UINT16_MAX || !read(data, 4, event.source_flags) ||
+                !pointer(data, 8, wide, event.address) ||
+                !pointer(data, 8 + 2 * ptr_size, wide, event.source_sequence) ||
+                !read(data, 8 + 3 * ptr_size, match)) return false;
+            event.id = static_cast<std::uint16_t>(major);
+            event.kind = Kind::irp_call;
+        } else {
+            if (!pointer(data, 0, wide, event.source_sequence) || !read(data, ptr_size, match)) return false;
+            event.kind = Kind::irp_return;
+        }
+        event.value = match;
+        event.has_value = true;
     } else if (provider == disk && (op == 10 || op == 11) && event.version <= 3) {
         std::uint32_t bytes{};
         if (!read(data, 8, bytes)) return false;

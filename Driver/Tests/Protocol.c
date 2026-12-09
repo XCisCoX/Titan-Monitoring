@@ -17,6 +17,10 @@ _Static_assert(TITAN_IOCTL_CONFIGURE ==
 _Static_assert(TITAN_IOCTL_READ ==
                CTL_CODE(TITAN_DRIVER_DEVICE_TYPE, 0x802, METHOD_BUFFERED,
                         FILE_READ_DATA | FILE_WRITE_DATA), "Read CTL_CODE");
+_Static_assert(TITAN_IOCTL_TIMING ==
+               CTL_CODE(TITAN_DRIVER_DEVICE_TYPE, 0x803, METHOD_BUFFERED,
+                        FILE_READ_DATA | FILE_WRITE_DATA), "Timing CTL_CODE");
+_Static_assert(sizeof(TITAN_DRIVER_TIMING) == 40, "Timing ABI");
 
 typedef struct BATCH_BUFFER {
     TITAN_DRIVER_BATCH header;

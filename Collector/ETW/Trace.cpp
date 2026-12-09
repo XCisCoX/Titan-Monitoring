@@ -112,6 +112,7 @@ struct Receiver {
     bool live;
     TRACEHANDLE session{};
     bool ambiguous_legacy_cpu{};
+    std::uint32_t logical_processors{};
     bool first{true};
     bool failed{};
     ULONGLONG next_query{};
@@ -175,6 +176,8 @@ void WINAPI receive(PEVENT_RECORD record) noexcept {
         if (event.raw < receiver.latest) ++stats.out_of_order;
         receiver.latest = (std::max)(receiver.latest, event.raw);
         event.seconds = elapsed(stats.origin, event.raw, stats.clock_frequency);
+        if (event.kind == Kind::profile_interval)
+            event.peer = receiver.logical_processors ? receiver.logical_processors : unknown_id;
         if ((event.kind == Kind::dpc || event.kind == Kind::isr || event.kind == Kind::driver) &&
             stats.clock_type == 1 &&
             event.related_raw > 0 && event.related_raw <= event.raw) {
@@ -206,15 +209,31 @@ ULONG WINAPI buffer(PEVENT_TRACE_LOGFILEW file) noexcept {
     return !receiver.failed && (receiver.live || !receiver.token.stop_requested());
 }
 
-ULONG flags(TraceOptions::Mode mode, bool interrupt_timing) {
+ULONG flags(const TraceOptions& options) {
+    const auto mode = options.mode;
     ULONG result = EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_THREAD | EVENT_TRACE_FLAG_IMAGE_LOAD;
+    if (mode == TraceOptions::Mode::custom) {
+        const auto& c = options.custom;
+        if (c.cpu) result |= EVENT_TRACE_FLAG_PROFILE;
+        if (c.scheduler) result |= EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_DISPATCHER;
+        if (c.disk) result |= EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_IO_INIT | EVENT_TRACE_FLAG_DISK_FILE_IO;
+        if (c.files) result |= EVENT_TRACE_FLAG_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT;
+        if (c.network) result |= EVENT_TRACE_FLAG_NETWORK_TCPIP;
+        if (c.interrupts) result |= EVENT_TRACE_FLAG_DPC | EVENT_TRACE_FLAG_INTERRUPT;
+        if (c.registry) result |= EVENT_TRACE_FLAG_REGISTRY;
+        if (c.virtual_memory) result |= EVENT_TRACE_FLAG_MEMORY_PAGE_FAULTS | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS |
+            EVENT_TRACE_FLAG_VIRTUAL_ALLOC;
+        if (options.driver_io) result |= EVENT_TRACE_FLAG_DRIVER;
+        return result;
+    }
     if (mode != TraceOptions::Mode::lightweight) {
         result |= EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_DISPATCHER | EVENT_TRACE_FLAG_PROFILE |
             EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_FILE_IO | EVENT_TRACE_FLAG_FILE_IO |
             EVENT_TRACE_FLAG_FILE_IO_INIT | EVENT_TRACE_FLAG_NETWORK_TCPIP;
     }
-    if (interrupt_timing || mode == TraceOptions::Mode::deep)
+    if (options.interrupt_timing || mode != TraceOptions::Mode::lightweight)
         result |= EVENT_TRACE_FLAG_DPC | EVENT_TRACE_FLAG_INTERRUPT;
+    if (options.driver_io) result |= EVENT_TRACE_FLAG_DRIVER;
     if (mode == TraceOptions::Mode::deep) {
         result |= EVENT_TRACE_FLAG_REGISTRY |
             EVENT_TRACE_FLAG_MEMORY_PAGE_FAULTS | EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS |
@@ -238,14 +257,14 @@ ULONG start(Session& session, const TraceOptions& options) {
     std::copy(name.begin(), name.end(), session.config.logger);
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1;
-    props.BufferSize = 64;
-    props.MinimumBuffers = 8;
-    props.MaximumBuffers = 256;
+    props.BufferSize = options.buffer_kb;
+    props.MinimumBuffers = options.min_buffers;
+    props.MaximumBuffers = options.max_buffers;
     props.FlushTimer = 1;
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
     if (options.system) {
         props.LogFileMode |= system_logger_mode;
-        props.EnableFlags = flags(options.mode, options.interrupt_timing);
+        props.EnableFlags = flags(options);
     }
     if (options.recording.empty()) {
         props.LogFileNameOffset = 0;
@@ -272,11 +291,16 @@ DWORD run_trace(const TraceOptions& options, const std::function<void(const Even
     if (token.stop_requested()) return ERROR_CANCELLED;
     if (options.reorder_ms > 10'000 || (!options.input.empty() && !options.recording.empty()) ||
         (!options.recording.empty() && !options.max_recording_mb) ||
-        (options.stack_sampling && (!options.system || options.mode == TraceOptions::Mode::lightweight)))
+        options.buffer_kb < 16 || options.buffer_kb > 256 || !options.min_buffers ||
+        options.max_buffers < options.min_buffers || options.max_buffers > 1024 ||
+        (options.stack_sampling && (!options.system || options.mode == TraceOptions::Mode::lightweight ||
+            (options.mode == TraceOptions::Mode::custom && !options.custom.cpu))) ||
+        ((options.pool_tracing || options.driver_io) && !options.system))
         return ERROR_INVALID_PARAMETER;
 
     ProfilePrivilege privilege;
-    if (options.input.empty() && options.system && options.mode != TraceOptions::Mode::lightweight) {
+    if (options.input.empty() && options.system &&
+        (options.mode != TraceOptions::Mode::lightweight || options.pool_tracing || options.driver_io)) {
         const auto status = privilege.acquire();
         if (status != ERROR_SUCCESS) return status;
     }
@@ -303,6 +327,14 @@ DWORD run_trace(const TraceOptions& options, const std::function<void(const Even
     if (consumer.id == invalid_trace) return GetLastError();
     receiver.ambiguous_legacy_cpu = live ? GetActiveProcessorGroupCount() > 1
                                         : file.LogfileHeader.NumberOfProcessors > 64;
+    receiver.logical_processors = live ? GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)
+                                       : file.LogfileHeader.NumberOfProcessors;
+    stats.logical_processors = receiver.logical_processors;
+    stats.os_major = file.LogfileHeader.VersionDetail.MajorVersion;
+    stats.os_minor = file.LogfileHeader.VersionDetail.MinorVersion;
+    stats.os_build = file.LogfileHeader.ProviderVersion;
+    stats.boot_filetime = file.LogfileHeader.BootTime.QuadPart;
+    stats.start_filetime = file.LogfileHeader.StartTime.QuadPart;
 
     stats.clock_type = live ? 1 : file.LogfileHeader.ReservedFlags;
     if (stats.clock_type == 1) {
@@ -317,11 +349,27 @@ DWORD run_trace(const TraceOptions& options, const std::function<void(const Even
     if (stats.clock_frequency <= 0) return ERROR_NOT_SUPPORTED;
 
     if (live) {
-        if (options.stack_sampling) {
-            CLASSIC_EVENT_ID id{};
-            id.EventGuid = performance_provider;
-            id.Type = 46;
-            const auto status = TraceSetInformation(session.id, TraceStackTracingInfo, &id, sizeof(id));
+        if (options.pool_tracing) {
+            constexpr GUID system_memory{0x82958ca9,0xb6cd,0x47f8,{0xa3,0xa8,0x03,0xae,0x85,0xa4,0xbc,0x24}};
+            constexpr ULONGLONG system_memory_kw_pool = 8;
+            const auto status = EnableTraceEx2(session.id, &system_memory, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_VERBOSE, system_memory_kw_pool, 0, 0, nullptr);
+            if (status != ERROR_SUCCESS) return status;
+        }
+        if (options.stack_sampling || options.pool_tracing) {
+            CLASSIC_EVENT_ID ids[3]{};
+            unsigned count{};
+            if (options.stack_sampling) {
+                ids[count].EventGuid = performance_provider;
+                ids[count++].Type = 46;
+            }
+            if (options.pool_tracing) {
+                ids[count].EventGuid = pool_provider;
+                ids[count++].Type = 32;
+                ids[count].EventGuid = pool_provider;
+                ids[count++].Type = 33;
+            }
+            const auto status = TraceSetInformation(session.id, TraceStackTracingInfo, ids, count * sizeof(ids[0]));
             if (status != ERROR_SUCCESS) return status;
         }
         for (const auto& provider : options.providers) {

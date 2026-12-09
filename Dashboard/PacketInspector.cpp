@@ -28,6 +28,109 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t row_limit = 4096;
 constexpr std::size_t preview_limit = 512;
 
+struct BrowserKeyLogSetup {
+    const char* name;
+    const char* installed_path;
+    bool firefox{};
+};
+
+constexpr BrowserKeyLogSetup browser_setups[] = {
+    {"Edge", R"(Microsoft\Edge\Application\msedge.exe)"},
+    {"Chrome", R"(Google\Chrome\Application\chrome.exe)"},
+    {"Firefox", R"(Mozilla Firefox\firefox.exe)", true},
+    {"Brave", R"(BraveSoftware\Brave-Browser\Application\brave.exe)"},
+    {"Vivaldi", R"(Vivaldi\Application\vivaldi.exe)"},
+};
+
+std::string browser_key_log_command(const BrowserKeyLogSetup& browser) {
+    std::string command = "$browserName = '" + std::string(browser.name) + "'\n";
+    command += "$installPath = '" + std::string(browser.installed_path) + "'\n";
+    command += R"POWERSHELL($installRoots = @($env:ProgramFiles, [Environment]::GetFolderPath('ProgramFilesX86'), $env:LOCALAPPDATA)
+$browserPath = $installRoots | Where-Object { $_ } | ForEach-Object { Join-Path $_ $installPath } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $browserPath) {
+    throw "$browserName was not found in Program Files or Local AppData."
+}
+$testDir = Join-Path $env:LOCALAPPDATA ("Titan\$browserName-TlsTest-" + [guid]::NewGuid().ToString('N'))
+$testProfile = Join-Path $testDir 'profile'
+New-Item -ItemType Directory -Path $testProfile -ErrorAction Stop | Out-Null
+$tlsLog = Join-Path $testDir 'tls-session.keys'
+)POWERSHELL";
+    if (browser.firefox) {
+        command += R"POWERSHELL($profilePreferences = 'user_pref("network.http.http3.enable", false);'
+Set-Content -LiteralPath (Join-Path $testProfile 'user.js') -Value $profilePreferences -Encoding Ascii -ErrorAction Stop
+$previousTlsLog = [Environment]::GetEnvironmentVariable('SSLKEYLOGFILE', 'Process')
+try {
+    [Environment]::SetEnvironmentVariable('SSLKEYLOGFILE', $tlsLog, 'Process')
+    $browserArgs = @('--no-remote', '--profile', ('"{0}"' -f $testProfile), 'about:blank')
+    Start-Process -FilePath $browserPath -ArgumentList $browserArgs -WindowStyle Normal -ErrorAction Stop
+} finally {
+    [Environment]::SetEnvironmentVariable('SSLKEYLOGFILE', $previousTlsLog, 'Process')
+}
+)POWERSHELL";
+    } else {
+        command += R"POWERSHELL($browserArgs = @(
+    ('--user-data-dir="{0}"' -f $testProfile),
+    ('--ssl-key-log-file="{0}"' -f $tlsLog),
+    '--no-first-run', '--disable-sync', '--disable-quic', 'about:blank'
+)
+Start-Process -FilePath $browserPath -ArgumentList $browserArgs -WindowStyle Normal -ErrorAction Stop
+)POWERSHELL";
+    }
+    command += R"POWERSHELL(Set-Clipboard -Value $tlsLog
+Write-Host "Key log path copied to the clipboard. $browserName writes the file after an HTTPS connection."
+Write-Host $tlsLog
+)POWERSHELL";
+    return command;
+}
+
+void draw_tls_key_log_help() {
+    ImGui::SameLine();
+    if (ImGui::SmallButton("How do I get a key log?")) ImGui::OpenPopup("TLS key log help");
+    const auto viewport = ImGui::GetMainViewport()->WorkSize;
+    ImGui::SetNextWindowSize(ImVec2(std::clamp(viewport.x - 20.f, 1.f, 570.f), 0.f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(viewport.x, std::max(1.f, viewport.y - 20.f)));
+    if (!ImGui::BeginPopupModal("TLS key log help", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextWrapped("A key log is a file a supported app creates. It lets TITAN read the captured TLS "
+                       "connections listed in that file.");
+    if (ImGui::BeginTabBar("##key-log-apps")) {
+        for (const auto& browser : browser_setups) {
+            if (!ImGui::BeginTabItem(browser.name)) continue;
+            ImGui::TextWrapped("1. Copy the setup, open Windows PowerShell, paste it and press Enter. "
+                               "It opens a separate browser profile and copies the key file path.");
+            const auto copy = "Copy " + std::string(browser.name) + " setup";
+            if (ImGui::Button(copy.c_str())) ImGui::SetClipboardText(browser_key_log_command(browser).c_str());
+            if (browser.firefox)
+                ImGui::TextWrapped("2. For live capture, open about:processes in Firefox and find the Socket "
+                                   "Process PID if listed. Otherwise, use the main Firefox PID.");
+            else
+                ImGui::TextWrapped("2. For live capture, expand your browser in TITAN's Process activity and "
+                                   "find Network service. You can also find its PID in the browser task manager (Shift+Esc).");
+            ImGui::TextWrapped("Open Live packets for that process and start capture. Then visit "
+                               "https://example.com/ in the test window.");
+            ImGui::TextWrapped("3. Select a TCP payload row. Open the TLS tab, click Choose TLS key log, and "
+                               "paste the path from PowerShell into File name. Click Decrypt selected packet.");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Other apps")) {
+            ImGui::TextWrapped("Look up TLS key logging in the app's documentation. Some apps accept "
+                               "SSLKEYLOGFILE as the path to a new log when the app starts. Use the app's "
+                               "documented setup for a test session.");
+            ImGui::TextWrapped("Start capture, make a fresh HTTPS connection in that session, and choose the "
+                               "log it created. For an app without key export, use its network debugger or "
+                               "application logs to see requests and responses.");
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::Spacing();
+    ImGui::TextWrapped("For a saved capture, choose the log from the same test session and click Decode frame. "
+                       "Live decryption needs the updated WFP driver. TITAN supports AES-GCM TLS over TCP.");
+    ImGui::TextWrapped("Keep the log private and close the test app to stop logging.");
+    if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 using Bytes = std::span<const std::uint8_t>;
 
 std::uint16_t be16(Bytes bytes, std::size_t index) {
@@ -128,7 +231,14 @@ struct PacketRow {
     Endpoints endpoints;
     std::vector<std::uint8_t> bytes;
     bool inbound{}, transport_header{};
+    std::optional<TcpTransportView> tcp;
 };
+
+TcpTransportView tcp_view(const PacketRow& row) {
+    auto packet = *row.tcp;
+    packet.bytes = row.bytes;
+    return packet;
+}
 
 std::optional<Bytes> payload(const PacketRow& row) {
     const Bytes data(row.bytes);
@@ -195,7 +305,7 @@ void append_preview(PacketView& view, double seconds, std::uint32_t length, int 
     view.bytes += bytes.size();
     const auto count = std::min(bytes.size(), preview_limit);
     retain(view, {view.frames, length, static_cast<std::uint32_t>(bytes.size()), seconds, describe(bytes, link),
-                  {bytes.begin(), bytes.begin() + count}});
+                  {bytes.begin(), bytes.begin() + count}, false, false, {}});
 }
 
 }
@@ -257,6 +367,7 @@ public:
             reset();
             return false;
         }
+        draw_tls_key_log_help();
         ImGui::Spacing();
         ImGui::SeparatorText("Packet inspection");
         if (target_) {
@@ -283,7 +394,7 @@ public:
             }
             draw_packets(*data);
         }
-        if (target_) draw_live_preview();
+        if (target_) draw_live_preview(owner, data);
         else draw_decoder(owner);
         return true;
     }
@@ -386,9 +497,17 @@ private:
             view.bytes += packet.bytes.size();
             if (packet.copy_failed) ++view.copy_failed;
             else if (packet.bytes.size() < packet.indicated_bytes) ++view.truncated;
-            retain(view, {view.frames, packet.indicated_bytes, static_cast<std::uint32_t>(packet.bytes.size()), seconds,
+            PacketRow row{view.frames, packet.indicated_bytes, static_cast<std::uint32_t>(packet.bytes.size()), seconds,
                           std::move(endpoints), {packet.bytes.begin(), packet.bytes.end()}, packet.inbound,
-                          packet.transport_header});
+                          packet.transport_header, {}};
+            if (packet.protocol == IPPROTO_TCP && packet.transport_header && !packet.copy_failed) {
+                row.tcp = TcpTransportView{{}, row.frame, row.length, packet.ip_version,
+                    packet.inbound ? packet.remote_port : packet.local_port,
+                    packet.inbound ? packet.local_port : packet.remote_port,
+                    packet.inbound ? packet.remote : packet.local,
+                    packet.inbound ? packet.local : packet.remote};
+            }
+            retain(view, std::move(row));
             update();
         };
         const auto error = capture_wfp(target, duration, receive, [&](const WfpReadStatus& status) {
@@ -504,7 +623,7 @@ private:
         }
     }
 
-    void draw_live_preview() {
+    void draw_live_preview(HWND owner, const std::shared_ptr<const PacketView>& data) {
         if (!selected_frame_) {
             ImGui::TextDisabled("Select an observation to inspect it. Payloads appear here as they arrive.");
             return;
@@ -526,7 +645,7 @@ private:
                 else {
                     ImGui::TextDisabled("%zu payload bytes. Binary characters are shown as dots.", bytes->size());
                     if (selected.endpoints.protocol == "TCP" && could_be_tls(*bytes))
-                        ImGui::TextDisabled("Possible TLS record. This live view shows the captured bytes.");
+                        ImGui::TextDisabled("Possible TLS record. Use the TLS tab to authenticate and decrypt it.");
                     if (ImGui::BeginChild("WfpPayloadText", ImVec2(-1, -1), ImGuiChildFlags_Borders)) {
                         ImGui::PushTextWrapPos(0.f);
                         ImGui::TextUnformatted(selected_payload_.c_str());
@@ -545,8 +664,70 @@ private:
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
+            if (selected.endpoints.protocol == "TCP" && ImGui::BeginTabItem("TLS")) {
+                draw_live_decoder(owner, data);
+                ImGui::EndTabItem();
+            }
             ImGui::EndTabBar();
         }
+    }
+
+    void draw_live_decoder(HWND owner, const std::shared_ptr<const PacketView>& data) {
+        ImGui::BeginDisabled(decoding_.load());
+        draw_key_log(owner);
+        ImGui::SameLine();
+        const auto bytes = payload(*selected_frame_);
+        const bool available = data && selected_frame_->tcp && bytes && !bytes->empty() &&
+            !data->rows.empty() && selected_frame_->frame >= data->rows.front()->frame;
+        ImGui::BeginDisabled(!available || key_log_.empty());
+        if (ImGui::Button("Decrypt selected packet")) {
+            follow_ = false;
+            const auto selected = selected_frame_;
+            const auto keys = key_log_;
+            start_decode([data, selected, keys](std::stop_token stop) {
+                std::vector<TcpTransportView> packets;
+                packets.reserve(data->rows.size());
+                for (const auto& row : data->rows)
+                    if (row->tcp) packets.push_back(tcp_view(*row));
+                const bool limited = data->wfp.dropped || data->truncated || data->copy_failed ||
+                    data->frames > data->rows.size();
+                return decode_live_packet(tcp_view(*selected), packets, keys, limited, stop);
+            });
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Start capture before opening a new TLS connection. Choose that application's session key log.");
+        if (!selected_frame_->tcp)
+            ImGui::TextDisabled("This observation lacks a TCP header. Inbound decryption needs the updated WFP driver.");
+        else if (!available)
+            ImGui::TextDisabled("Select a retained observation containing TCP payload.");
+        if (decoding_.load()) ImGui::TextDisabled("Decoding...");
+        const auto decoded = decoded_.load();
+        if (decoded && decoded_frame_ == frame_) {
+            if (ImGui::BeginChild("LiveTlsOutput", ImVec2(-1, -1), ImGuiChildFlags_Borders,
+                                  ImGuiWindowFlags_HorizontalScrollbar)) draw_decode_result(*decoded);
+            ImGui::EndChild();
+        }
+    }
+
+    void draw_key_log(HWND owner) {
+        if (ImGui::Button("Choose TLS key log...")) {
+            if (const auto key = choose_file(owner, FileDialog::tls_key_log)) {
+                key_log_ = *key;
+                decoded_.store({});
+            }
+        }
+        if (!key_log_.empty()) {
+            ImGui::SameLine(); ImGui::TextUnformatted(utf8(key_log_.filename().wstring()).c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear keys")) { key_log_.clear(); decoded_.store({}); }
+        }
+    }
+
+    static void draw_decode_result(const PacketDecodeResult& decoded) {
+        if (!decoded.text.empty()) ImGui::TextUnformatted(decoded.text.c_str());
+        if (!decoded.diagnostic.empty()) ImGui::TextWrapped("%s", decoded.diagnostic.c_str());
+        if (decoded.truncated) ImGui::TextDisabled("Decoder output shortened.");
     }
 
     void draw_decoder(HWND owner) {
@@ -556,13 +737,7 @@ private:
         ImGui::SetNextItemWidth(110);
         ImGui::InputScalar("Frame", ImGuiDataType_U32, &frame_);
         ImGui::SameLine();
-        if (ImGui::Button("Choose TLS key log...")) {
-            if (const auto key = choose_file(owner, FileDialog::tls_key_log)) key_log_ = *key;
-        }
-        if (!key_log_.empty()) {
-            ImGui::SameLine(); ImGui::TextUnformatted(utf8(key_log_.filename().wstring()).c_str());
-            ImGui::SameLine(); if (ImGui::SmallButton("Clear keys")) { key_log_.clear(); decoded_.store({}); }
-        }
+        draw_key_log(owner);
         ImGui::SameLine();
         ImGui::BeginDisabled(!frame_);
         if (ImGui::Button("Decode frame")) decode();
@@ -573,9 +748,7 @@ private:
         const auto decoded = decoded_.load();
         if (ImGui::BeginChild("PacketDecodeOutput", ImVec2(-1, -1), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
             if (decoded && decoded_frame_ == frame_) {
-                if (!decoded->text.empty()) ImGui::TextUnformatted(decoded->text.c_str());
-                if (!decoded->diagnostic.empty()) ImGui::TextWrapped("%s", decoded->diagnostic.c_str());
-                if (decoded->truncated) ImGui::TextDisabled("Decoder output shortened.");
+                draw_decode_result(*decoded);
             } else if (selected_frame_ && selected_frame_->frame == frame_) {
                 ImGui::TextUnformatted(selected_preview_.c_str());
                 if (selected_frame_->included > selected_frame_->bytes.size())
@@ -586,16 +759,24 @@ private:
     }
 
     void decode() {
+        start_decode([file = file_, keys = key_log_, frame = frame_](std::stop_token stop) {
+            return decode_packet(file, frame, keys, stop);
+        });
+    }
+
+    template<class Decode>
+    void start_decode(Decode decode) {
         try {
             decoder_ = {};
             decoded_.store({});
             decoded_frame_ = frame_;
             decoding_.store(true);
-            decoder_ = std::jthread([this, file = file_, keys = key_log_, frame = frame_](std::stop_token stop) {
+            decoder_ = std::jthread([this, decode = std::move(decode)](std::stop_token stop) {
                 try {
-                    decoded_.store(std::make_shared<PacketDecodeResult>(decode_packet(file, frame, keys, stop)));
+                    decoded_.store(std::make_shared<PacketDecodeResult>(decode(stop)));
                 } catch (...) {
-                    decoded_.store({});
+                    decoded_.store(std::make_shared<PacketDecodeResult>(
+                        PacketDecodeResult{PacketDecodeStatus::unavailable, {}, "Packet decoding could not complete."}));
                 }
                 decoding_.store(false);
             });

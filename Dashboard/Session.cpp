@@ -24,7 +24,7 @@ std::int64_t half_index(std::int64_t value) noexcept {
 
 class Accumulator {
 public:
-    void append(const Event& event) {
+    void append(const Event& event, const TraceStats& trace) {
         const auto track = static_cast<std::size_t>(track_for(event.kind));
         ++total_;
         ++counts_[track];
@@ -32,7 +32,7 @@ public:
             rows_.pop_front();
         }
         Row row{total_, event, correlation_.consume(event)};
-        retain_driver_usage(event, row.observation);
+        driver_profiler_.consume(event, row.observation, correlation_.kernel_images(), trace);
         constexpr std::size_t displayed_name_bytes = 768;
         constexpr std::size_t displayed_frames = 256;
         if (row.event.name.size() > displayed_name_bytes) {
@@ -88,7 +88,9 @@ public:
         ++buckets_[index][track];
     }
 
-    std::shared_ptr<Snapshot> snapshot() const {
+    void finish() { driver_profiler_.finish(correlation_.kernel_images()); }
+
+    std::shared_ptr<Snapshot> snapshot(const TraceStats& trace) const {
         auto result = std::make_shared<Snapshot>();
         result->total = total_;
         result->evicted = total_ - rows_.size();
@@ -108,26 +110,7 @@ public:
             result->disks.push_back({second + .5, stats == disks_.end() ? 0. : stats->second[0],
                 stats == disks_.end() ? 0. : stats->second[1]});
         }
-        const auto usage_start = std::max(disk_end - 5, static_cast<std::int64_t>(std::ceil(first_)));
-        if (usage_start < disk_end) {
-            result->driver_window_seconds = static_cast<double>(disk_end - usage_start);
-            for (const auto& bin : system_samples_)
-                if (bin.second >= usage_start && bin.second < disk_end)
-                    result->samples_in_driver_window += bin.samples;
-        }
-        result->interrupt_coverage = interrupt_seen_;
-        for (const auto& [path, driver] : drivers_) {
-            if (!driver.mappings) continue;
-            DriverUsage usage;
-            usage.path = path;
-            for (const auto& bin : driver.bins) {
-                if (bin.second < usage_start || bin.second >= disk_end) continue;
-                usage.samples += bin.samples;
-                usage.dpc_seconds += bin.dpc;
-                usage.isr_seconds += bin.isr;
-            }
-            result->drivers.push_back(std::move(usage));
-        }
+        result->driver_profile = driver_profiler_.report(trace);
         result->rows.assign(rows_.begin(), rows_.end());
         std::sort(result->rows.begin(), result->rows.end(), [](const Row& a, const Row& b) {
             const auto time_a = std::isfinite(a.event.seconds) ? a.event.seconds : 0.0;
@@ -142,61 +125,6 @@ public:
     }
 
 private:
-    struct UsageBin {
-        std::int64_t second{-1'000'000'000'001};
-        std::uint64_t samples{};
-        double dpc{}, isr{};
-    };
-    struct DriverState {
-        unsigned mappings{};
-        std::array<UsageBin, 6> bins;
-    };
-    struct ImageMapping {
-        std::int64_t start;
-        std::string path;
-    };
-    static UsageBin& bin_for(std::array<UsageBin, 6>& bins, std::int64_t second) {
-        auto& bin = bins[static_cast<std::size_t>((second % 6 + 6) % 6)];
-        if (bin.second != second) bin = UsageBin{second};
-        return bin;
-    }
-
-    void retain_driver_usage(const Event& event, const Observation& observation) {
-        if (event.kind == Kind::loss) {
-            images_.clear();
-            drivers_.clear();
-            return;
-        }
-        if ((event.kind == Kind::image_load || event.kind == Kind::image_unload) && event.pid == 0) {
-            auto image = images_.find(event.address);
-            if (image != images_.end() && (event.raw < image->second.start ||
-                (event.kind == Kind::image_load && event.rundown))) return;
-            if (image != images_.end()) {
-                auto previous = drivers_.find(image->second.path);
-                if (previous != drivers_.end() && --previous->second.mappings == 0)
-                    drivers_.erase(previous);
-                images_.erase(image);
-            }
-            if (event.kind == Kind::image_load && !event.name.empty() && images_.size() < 8192) {
-                images_.emplace(event.address, ImageMapping{event.raw, event.name});
-                ++drivers_[event.name].mappings;
-            }
-            return;
-        }
-        if (event.kind != Kind::sample && event.kind != Kind::dpc && event.kind != Kind::isr) return;
-        if (!std::isfinite(event.seconds) || std::abs(event.seconds) > 1e12 || event.seconds < last_ - 5.) return;
-        const auto second = static_cast<std::int64_t>(std::floor(event.seconds));
-        if (event.kind == Kind::sample) ++bin_for(system_samples_, second).samples;
-        if (event.has_duration && (event.kind == Kind::dpc || event.kind == Kind::isr)) interrupt_seen_ = true;
-        if (observation.module.empty()) return;
-        auto driver = drivers_.find(observation.module);
-        if (driver == drivers_.end()) return;
-        auto& bin = bin_for(driver->second.bins, second);
-        if (event.kind == Kind::sample) ++bin.samples;
-        else if (event.has_duration && event.kind == Kind::dpc) bin.dpc += event.duration_seconds;
-        else if (event.has_duration) bin.isr += event.duration_seconds;
-    }
-
     void retain_network(const Event& event) {
         while (!network_.empty() && network_.front().seconds < last_ - 60.) {
             network_trimmed_ = std::max(network_trimmed_, network_.front().seconds);
@@ -227,10 +155,7 @@ private:
     }
 
     std::deque<Row> rows_;
-    std::unordered_map<std::string, DriverState> drivers_;
-    std::unordered_map<std::uint64_t, ImageMapping> images_;
-    std::array<UsageBin, 6> system_samples_;
-    bool interrupt_seen_{};
+    DriverProfiler driver_profiler_;
     std::deque<NetworkPoint> network_;
     std::deque<ProcessDiskPoint> process_disks_;
     double process_disk_trimmed_{-1e12};
@@ -252,7 +177,8 @@ Track track_for(Kind kind) noexcept {
     switch (kind) {
     case Kind::context_switch:
     case Kind::thread_ready: return Track::scheduler;
-    case Kind::sample: return Track::profile;
+    case Kind::sample:
+    case Kind::pmc_sample: return Track::profile;
     case Kind::process_start:
     case Kind::process_end:
     case Kind::thread_start:
@@ -264,9 +190,13 @@ Track track_for(Kind kind) noexcept {
     case Kind::file: return Track::files;
     case Kind::network: return Track::network;
     case Kind::page_fault:
-    case Kind::virtual_memory: return Track::memory;
+    case Kind::virtual_memory:
+    case Kind::pool_allocate:
+    case Kind::pool_free: return Track::memory;
     case Kind::dpc:
     case Kind::isr: return Track::interrupt;
+    case Kind::irp_call:
+    case Kind::irp_return:
     case Kind::driver: return Track::driver;
     case Kind::loss: return Track::integrity;
     default: return Track::other;
@@ -314,19 +244,20 @@ void Session::run(const TraceOptions& options, const std::wstring& archive, std:
         Accumulator accumulator;
         auto publish_at = Clock::now();
         const auto sink = [&](const Event& event) {
-            accumulator.append(event);
+            accumulator.append(event, stats);
             if (const auto now = Clock::now(); now >= publish_at) {
-                auto result = accumulator.snapshot();
+                auto result = accumulator.snapshot(stats);
                 result->trace = stats;
                 snapshot_.store(std::move(result), std::memory_order_release);
-                publish_at = now + std::chrono::milliseconds(350);
+                publish_at = now + std::chrono::milliseconds(refresh_ms_.load());
             }
         };
         DWORD status = ERROR_SUCCESS;
         if (options.service_feed) status = live::consume(sink, stop, stats);
         else if (archive.empty()) status = run_trace(options, sink, stop, stats);
-        else stats = replay_archive(archive, sink, stop);
-        auto result = accumulator.snapshot();
+        else stats = replay_archive(archive, sink, stop, -INFINITY, INFINITY, &stats);
+        accumulator.finish();
+        auto result = accumulator.snapshot(stats);
         result->trace = stats;
         result->status = status;
         result->finished = true;
