@@ -6,6 +6,7 @@
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -111,9 +112,85 @@ class LivePipe::Impl {
 public:
     Impl() : worker_([this](std::stop_token stop) { serve(stop); }) {}
 
+    void submit_modules(std::int64_t raw, std::vector<Event> modules) {
+        std::lock_guard lock(snapshot_mutex_);
+        snapshot_raw_ = raw;
+        snapshot_ = std::move(modules);
+        snapshot_ready_.store(true, std::memory_order_release);
+    }
+
+    bool take_inventory_request() { return inventory_requested_.exchange(false, std::memory_order_acq_rel); }
+
     void publish(const Event& event, const TraceStats& stats) {
         if (event.kind == Kind::pool_allocate || event.kind == Kind::pool_free ||
             event.kind == Kind::irp_call || event.kind == Kind::irp_return || event.kind == Kind::pmc_sample) return;
+        if (stats.events_lost > last_events_lost_ || stats.buffers_lost > last_buffers_lost_ ||
+            event.kind == Kind::loss) {
+            last_events_lost_ = stats.events_lost;
+            last_buffers_lost_ = stats.buffers_lost;
+            inventory_requested_.store(true, std::memory_order_release);
+            if (event.kind != Kind::loss) {
+                Event gap;
+                gap.kind = Kind::loss;
+                gap.raw = event.raw;
+                gap.seconds = event.seconds;
+                gap.name = "System logger reported loss";
+                publish_record(gap, stats);
+            }
+        }
+        if (event.kind != Kind::loss && snapshot_ready_.load(std::memory_order_acquire)) {
+            std::vector<Event> modules;
+            std::int64_t raw{};
+            {
+                std::lock_guard lock(snapshot_mutex_);
+                if (event.raw >= snapshot_raw_ && stats.clock_frequency > 0) {
+                    raw = snapshot_raw_;
+                    modules.swap(snapshot_);
+                    snapshot_ready_.store(false, std::memory_order_release);
+                }
+            }
+            if (!modules.empty()) reconcile(raw, std::move(modules), stats);
+        }
+        publish_record(event, stats);
+    }
+
+private:
+    void reconcile(std::int64_t raw, std::vector<Event> modules, const TraceStats& stats) {
+        const auto seconds = static_cast<double>(raw - stats.origin) / stats.clock_frequency;
+        const auto same_name = [](std::string_view a, std::string_view b) {
+            const auto fold = [](char ch) { return ch >= 'A' && ch <= 'Z' ? ch + 'a' - 'A' : ch; };
+            return std::ranges::equal(a, b, [&](char x, char y) { return fold(x) == fold(y); });
+        };
+        std::vector<Event> absent;
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& [key, active] : images_) {
+                if (active.raw > raw) continue;
+                const auto found = std::ranges::lower_bound(modules, key.second, {}, &Event::address);
+                if (found != modules.end() && found->address == key.second &&
+                    same_name(found->name, active.name) && found->value == active.value) continue;
+                Event event{};
+                event.kind = Kind::image_unload;
+                event.pid = 0;
+                event.raw = raw;
+                event.seconds = seconds;
+                event.address = key.second;
+                event.name = active.name;
+                event.source_flags = reconciled_image_flag;
+                absent.push_back(std::move(event));
+            }
+        }
+        for (const auto& event : absent) publish_record(event, stats);
+        for (auto& event : modules) {
+            if (correlation_.kernel_images().at_base(event.address)) continue;
+            event.raw = raw;
+            event.seconds = seconds;
+            event.source_flags = reconciled_image_flag;
+            publish_record(event, stats);
+        }
+    }
+
+    void publish_record(const Event& event, const TraceStats& stats) {
         auto observation = correlation_.consume(event);
         const auto process_path = executable_path(event, stats.clock_frequency);
         const bool lifetime = event.kind >= Kind::process_start && event.kind <= Kind::image_unload;
@@ -130,7 +207,9 @@ public:
             processes_.clear();
             threads_.clear();
             images_.clear();
+            profile_interval_.reset();
         }
+        if (event.kind == Kind::profile_interval) profile_interval_ = event;
         if (!connected_ && !lifetime) return;
         Event shared = event;
         shared.frames.clear();
@@ -151,7 +230,6 @@ public:
         }
     }
 
-private:
     void update_lifetime(const Event& event, Event& shared) {
         switch (event.kind) {
         case Kind::process_start:
@@ -238,6 +316,7 @@ private:
         std::vector<Event> inventory;
         const auto refresh_inventory = [&] {
             inventory.clear();
+            if (profile_interval_) inventory.push_back(*profile_interval_);
             const auto copy = [&](const auto& source) {
                 for (const auto& entry : source) {
                     inventory.push_back(entry.second);
@@ -296,6 +375,11 @@ private:
     }
 
     Correlation correlation_;
+    std::mutex snapshot_mutex_;
+    std::vector<Event> snapshot_;
+    std::int64_t snapshot_raw_{};
+    std::atomic_bool snapshot_ready_{}, inventory_requested_{true};
+    std::uint64_t last_events_lost_{}, last_buffers_lost_{};
     std::mutex mutex_;
     std::condition_variable_any activity_;
     bool connected_{};
@@ -304,11 +388,16 @@ private:
     std::unordered_map<std::uint32_t, Event> processes_, threads_;
     std::map<std::pair<std::uint32_t, std::uint64_t>, Event> images_;
     std::deque<Event> queue_;
+    std::optional<Event> profile_interval_;
     std::jthread worker_;
 };
 
 LivePipe::LivePipe() : impl_(std::make_unique<Impl>()) {}
 LivePipe::~LivePipe() = default;
 void LivePipe::publish(const Event& event, const TraceStats& stats) { impl_->publish(event, stats); }
+void LivePipe::submit_modules(std::int64_t raw, std::vector<Event> modules) {
+    impl_->submit_modules(raw, std::move(modules));
+}
+bool LivePipe::take_inventory_request() { return impl_->take_inventory_request(); }
 }
 

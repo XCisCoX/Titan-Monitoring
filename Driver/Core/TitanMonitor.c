@@ -1,4 +1,5 @@
 #include "TitanInternal.h"
+#include <aux_klib.h>
 
 TITAN_CONTEXT Titan;
 
@@ -103,6 +104,50 @@ static NTSTATUS TitanConfigure(PFILE_OBJECT File, ULONG Mask, UINT64 Capture)
     return status;
 }
 
+static NTSTATUS TitanModules(ULONG Maximum, TITAN_DRIVER_MODULES *Result, ULONG Output, ULONG_PTR *Written)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (!NT_SUCCESS(Titan.ModuleStatus)) return Titan.ModuleStatus;
+    if (Maximum == 0 || Maximum > TITAN_DRIVER_MODULE_LIMIT) return STATUS_INVALID_PARAMETER;
+    if (Output < sizeof(*Result) + Maximum * sizeof(TITAN_DRIVER_MODULE)) return STATUS_BUFFER_TOO_SMALL;
+    ULONG bytes = 0;
+    NTSTATUS status = AuxKlibQueryModuleInformation(&bytes, sizeof(AUX_MODULE_EXTENDED_INFO), NULL);
+    if (!NT_SUCCESS(status)) return status;
+    if (bytes == 0 || bytes % sizeof(AUX_MODULE_EXTENDED_INFO) != 0 ||
+        bytes / sizeof(AUX_MODULE_EXTENDED_INFO) > Maximum) return STATUS_BUFFER_TOO_SMALL;
+    PAUX_MODULE_EXTENDED_INFO modules = ExAllocatePoolZero(PagedPool, bytes, TITAN_POOL_TAG);
+    if (modules == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG used = bytes;
+    UINT64 first = (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+    status = AuxKlibQueryModuleInformation(&used, sizeof(*modules), modules);
+    UINT64 last = (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+    if (NT_SUCCESS(status) && used <= bytes && used % sizeof(*modules) == 0) {
+        ULONG count = used / sizeof(*modules);
+        RtlZeroMemory(Result, sizeof(*Result) + count * sizeof(TITAN_DRIVER_MODULE));
+        Result->version = TITAN_DRIVER_VERSION;
+        Result->size = sizeof(*Result);
+        Result->entry_size = sizeof(TITAN_DRIVER_MODULE);
+        Result->count = count;
+        Result->first_qpc = first;
+        Result->last_qpc = last;
+        TITAN_DRIVER_MODULE *entries = (TITAN_DRIVER_MODULE *)(Result + 1);
+        for (ULONG index = 0; index < count; ++index) {
+            const AUX_MODULE_EXTENDED_INFO *source = &modules[index];
+            TITAN_DRIVER_MODULE *entry = &entries[index];
+            entry->base = (UINT64)(ULONG_PTR)source->BasicInfo.ImageBase;
+            entry->image_size = source->ImageSize;
+            while (entry->path_bytes < sizeof(source->FullPathName) &&
+                   source->FullPathName[entry->path_bytes] != '\0') ++entry->path_bytes;
+            RtlCopyMemory(entry->path, source->FullPathName, entry->path_bytes);
+        }
+        *Written = sizeof(*Result) + count * sizeof(*entries);
+    } else if (NT_SUCCESS(status)) {
+        status = STATUS_DATA_ERROR;
+    }
+    ExFreePoolWithTag(modules, TITAN_POOL_TAG);
+    return status;
+}
+
 static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written)
 {
     ULONG code = Stack->Parameters.DeviceIoControl.IoControlCode;
@@ -122,7 +167,7 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
         return access;
     }
     if (code != TITAN_IOCTL_QUERY && code != TITAN_IOCTL_CONFIGURE && code != TITAN_IOCTL_READ &&
-        code != TITAN_IOCTL_TIMING) {
+        code != TITAN_IOCTL_TIMING && code != TITAN_IOCTL_MODULES) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     if (input != sizeof(TITAN_DRIVER_REQUEST) || buffer == NULL) {
@@ -152,6 +197,8 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
         return STATUS_SUCCESS;
     case TITAN_IOCTL_CONFIGURE:
         return output == 0 ? TitanConfigure(Stack->FileObject, request.arg, capture) : STATUS_INVALID_PARAMETER;
+    case TITAN_IOCTL_MODULES:
+        return TitanModules(request.arg, buffer, output, Written);
     case TITAN_IOCTL_TIMING: {
         if (request.arg != 0) return STATUS_INVALID_PARAMETER;
         if (output < sizeof(TITAN_DRIVER_TIMING)) return STATUS_BUFFER_TOO_SMALL;
@@ -296,6 +343,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     }
 
     TitanRegisterSources(Driver, RegistryPath);
+    Titan.ModuleStatus = AuxKlibInitialize();
     (VOID)TitanPacketInitialize(Driver);
     Titan.ReadyQpc = KeQueryPerformanceCounter(NULL);
     Titan.Device->Flags &= ~DO_DEVICE_INITIALIZING;

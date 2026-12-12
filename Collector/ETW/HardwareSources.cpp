@@ -4,19 +4,32 @@
 #include <cstring>
 
 namespace titan {
+std::uint32_t query_time_profile_interval() noexcept {
+    // TRACE_PROFILE_INTERVAL. The time profile source uses 100 ns units.
+    struct ProfileInterval { ULONG source, interval; } value{};
+    ULONG length{};
+    if (TraceQueryInformation(0, TraceSampledProfileIntervalInfo, &value, sizeof(value), &length) !=
+        ERROR_SUCCESS || length < sizeof(value) || value.source != 0 || value.interval > 10'000'000) return 0;
+    return value.interval;
+}
+
 DWORD query_hardware_sources(std::vector<HardwareSource>& result) {
     result.clear();
-    ULONG required{};
-    auto status = TraceQueryInformation(0, TraceProfileSourceListInfo, nullptr, 0, &required);
-    if (status != ERROR_INSUFFICIENT_BUFFER && status != ERROR_MORE_DATA) return status;
+    ULONG capacity = 64 * 1024;
+    ULONG status = ERROR_GEN_FAILURE;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         // PROFILE_SOURCE_INFO from evntrace.h. Some Windows toolchains omit this type.
         struct Prefix { ULONG next, source, minimum, maximum; ULONG64 reserved; };
-        if (required < sizeof(Prefix) || required > 1024 * 1024) return ERROR_INVALID_DATA;
-        std::vector<unsigned char> data(required);
-        status = TraceQueryInformation(0, TraceProfileSourceListInfo, data.data(), required, &required);
-        if (status == ERROR_INSUFFICIENT_BUFFER || status == ERROR_MORE_DATA) continue;
+        std::vector<unsigned char> data(capacity);
+        ULONG required{};
+        status = TraceQueryInformation(0, TraceProfileSourceListInfo, data.data(), capacity, &required);
+        if ((status == ERROR_INSUFFICIENT_BUFFER || status == ERROR_MORE_DATA || status == ERROR_BAD_LENGTH) &&
+            required > capacity && required <= 1024 * 1024) {
+            capacity = required;
+            continue;
+        }
         if (status != ERROR_SUCCESS) return status;
+        if (!required) return ERROR_SUCCESS;
         if (required > data.size()) return ERROR_INVALID_DATA;
         std::vector<HardwareSource> decoded;
         std::size_t offset{};

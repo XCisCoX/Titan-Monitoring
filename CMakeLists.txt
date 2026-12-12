@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(TitanKernelObservatory VERSION 0.1.0 LANGUAGES C CXX)
+project(TitanKernelObservatory VERSION 0.2.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "TITAN requires a 64-bit Windows user-mode toolchain")
@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 17)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Runtime output directory")
 add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
                         _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 if(MINGW)
@@ -48,6 +48,7 @@ add_executable(TitanDriverSetup Installer/DriverSetup.cpp)
 target_link_libraries(TitanDriverSetup PRIVATE advapi32 setupapi crypt32)
 titan_unicode(TitanDriverSetup)
 add_executable(TitanBenchmark Benchmarks/Workload.cpp)
+add_executable(TitanDriverWorkload Benchmarks/DriverWorkload.cpp)
 target_include_directories(TitanBenchmark PRIVATE "${PROJECT_SOURCE_DIR}")
 target_link_libraries(TitanBenchmark PRIVATE advapi32)
 titan_unicode(TitanBenchmark)
@@ -77,15 +78,21 @@ if(BUILD_TESTING)
         "-DOUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}"
         -P "${PROJECT_SOURCE_DIR}/Tests/Archive.cmake")
 endif()
-install(TARGETS TitanCLI TitanCollector TitanService TitanBenchmark TitanDriverSetup RUNTIME DESTINATION bin)
+install(TARGETS TitanCLI TitanCollector TitanService TitanBenchmark TitanDriverSetup TitanDriverWorkload
+    RUNTIME DESTINATION bin)
 if(BUILD_TESTING)
     install(TARGETS TitanDriverProtocolTests RUNTIME DESTINATION bin)
+    install(TARGETS TitanCoreTests TitanSymbolTests TitanDriverProfilerTests TitanArchiveCrashTest
+        RUNTIME DESTINATION Validation)
 endif()
-install(FILES SDK/TitanInstrumentation.hpp Shared/TitanDriver.h DESTINATION include/titan)
+install(FILES SDK/TitanInstrumentation.hpp Shared/TitanDriver.h Shared/TitanPacket.h DESTINATION include/titan)
 install(DIRECTORY Documentation/Samples DESTINATION Documentation)
 install(DIRECTORY Installer/ DESTINATION Installer FILES_MATCHING PATTERN "*.ps1")
+install(FILES Installer/README.md DESTINATION Installer)
+install(FILES Benchmarks/DriverReplay.ps1 DESTINATION Benchmarks)
 install(FILES README.md RESEARCH.md ARCHITECTURE.md ROADMAP.md PROGRESS.md CAPABILITIES.md DRIVER_DESIGN.md
     SECURITY.md EVENT_PROTOCOL.md PERFORMANCE.md LIMITATIONS.md TEST_REPORT.md BUILD.md
+    Documentation/DriverProfiling.md Documentation/DriverCapabilityMatrix.md
     DESTINATION Documentation)
 option(TITAN_BUILD_DASHBOARD "Build the ImGui/Direct3D dashboard" ON)
 if(TITAN_BUILD_DASHBOARD)

@@ -49,7 +49,7 @@ void ModuleTracker::consume(const Event& event) {
             return;
         }
         if (event.rundown) return;
-        if (at != active_.end()) retire(at, event, true);
+        if (at != active_.end()) retire(at, event, (event.source_flags & reconciled_image_flag) == 0);
         const auto end = ends_.find(event.address);
         if (end == ends_.end() || event.raw > end->second) {
             ends_[event.address] = event.raw;
@@ -63,10 +63,11 @@ void ModuleTracker::consume(const Event& event) {
         }
         return;
     }
-    if (!event.has_value || !event.value || event.name.empty() ||
+    if (!event.has_value || !event.value || event.value > UINT32_MAX || event.name.empty() ||
         (!event.address_opaque && event.value - 1 > UINT64_MAX - event.address)) return;
     const auto end = ends_.find(event.address);
-    if (end != ends_.end() && event.raw <= end->second) {
+    if (end != ends_.end() && (event.raw < end->second ||
+        (event.raw == end->second && (event.source_flags & reconciled_image_flag) == 0))) {
         ++rejected_;
         return;
     }

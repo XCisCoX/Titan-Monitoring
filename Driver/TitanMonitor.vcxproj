@@ -39,7 +39,7 @@
       <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\Core;$(MSBuildProjectDirectory)\..\Shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>Wdmsec.lib;Fwpkclnt.lib;Ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Wdmsec.lib;Fwpkclnt.lib;Ndis.lib;aux_klib.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>

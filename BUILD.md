@@ -17,6 +17,8 @@ For MinGW-w64 use `cmake -S . -B build-dashboard -G Ninja -DCMAKE_BUILD_TYPE=Rel
 
 ## Capture and replay
 
+See the [driver profiling guide](Documentation/DriverProfiling.md) for local and service-backed profiling, symbols, boot ETL, JSON/CSV comparison and the optional workload fixture. Once Setup has installed the components, the **TITAN Driver Profiling** Start menu shortcut opens the Drivers tab.
+
 Open **TITAN Kernel Observatory** from the Start menu using your normal Windows account. The installed collector starts automatically and supplies live data to the dashboard. The dashboard opens on **Performance** and shows a one-minute history of CPU, physical memory, disk throughput and active physical network adapter traffic. When physical-disk counters are unavailable, the disk chart uses completed physical transfers from the service's ETW session and labels the source.
 
 In **Process activity**, turn on **Watch** for up to 12 processes and choose **Show on charts**. Watched processes appear on the **Processor**, **Memory**, **Disk**, and **Network** charts. Turn off **Show system total** to rescale the chart. In **Disk** and **Network**, use the dropdown to choose combined traffic or a direction. **Disk** also offers **All process I/O** from Windows counters. Observed process transfer rates use up to five completed seconds of retained trace data.

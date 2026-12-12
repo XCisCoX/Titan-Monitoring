@@ -24,6 +24,7 @@ int main() {
     private_sample.attributed_module_size = 0x9000;
     private_sample.attributed_module_rva = 0x4567;
     private_sample.attributed_module_stamp = 123;
+    private_sample.attributed_kernel = true;
     std::vector<unsigned char> live_bytes;
     titan::live::encode(live_bytes, private_sample);
     std::span<const unsigned char> frame(live_bytes);
@@ -33,6 +34,7 @@ int main() {
           public_sample.attributed_module == "test-driver.sys" &&
           public_sample.attributed_module_size == 0x9000 && public_sample.attributed_module_rva == 0x4567 &&
           public_sample.attributed_module_stamp == 123);
+    CHECK(public_sample.attributed_kernel && public_sample.source_flags == 0);
     titan::Correlation live_attribution;
     CHECK(live_attribution.consume(public_sample).module_rva == 0x4567);
     auto truncated = std::span<const unsigned char>(live_bytes).first(live_bytes.size() - 1);

@@ -8,6 +8,8 @@ Buffers are allocated from non-executable nonpaged pool at load. Up to 256 cache
 
 The control device is created with `IoCreateDeviceSecure`, `FILE_DEVICE_SECURE_OPEN`, a dedicated security class and LocalSystem-only access. The read and configure path validates the owning file object, both access bits, exact request size, supported revision, output size and bounded counts. It supports a single consumer. Cleanup disables capture and advances the epoch. Unload removes the symbolic link and callback sources, drains rundown protection, then releases the device and pool.
 
+The optional TIMING query returns entry-to-ready QPC timing and the lifecycle buffer allocation size. MODULES takes a bounded snapshot using AuxKlib at PASSIVE_LEVEL. It copies documented module fields into a fixed layout under the existing LocalSystem access checks, then frees its temporary paged buffer. The user-mode service consumes the snapshot for address-map reconciliation. The feed publishes opaque identities and image-relative offsets. The control lock serializes short connection and capture-epoch transitions, and high-rate callbacks use the ring's existing per-shard synchronization. [AuxKlib module information](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/aux_klib/nf-aux_klib-auxklibquerymoduleinformation)
+
 File I/O, network metadata, driver unload and pool activity can come from applicable ETW sources. A file-system minifilter and an NDIS observer remain open.
 
 ## Live WFP transport observations

@@ -4,7 +4,8 @@ param(
     [string] $OutputFile = (Join-Path $PSScriptRoot '..\build\TITAN-Setup-x64.exe'),
     [string] $MakeNsis = 'makensis.exe',
     [string] $DriverPackage,
-    [string] $TestCertificate
+    [string] $TestCertificate,
+    [string] $WorkloadDriver
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,9 +13,15 @@ $stage = (Resolve-Path -LiteralPath $StageDirectory).Path
 $output = [IO.Path]::GetFullPath($OutputFile)
 $compiler = (Get-Command $MakeNsis -CommandType Application).Source
 
-foreach ($name in @('TitanDashboard', 'TitanService', 'TitanCollector', 'TitanCLI', 'TitanBenchmark', 'TitanDriverSetup')) {
+foreach ($name in @('TitanDashboard', 'TitanService', 'TitanCollector', 'TitanCLI', 'TitanBenchmark', 'TitanDriverSetup', 'TitanDriverWorkload')) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage "bin\$name.exe") -PathType Leaf)) {
         throw "The staged package is missing bin\$name.exe. Build TITAN and run cmake --install first."
+    }
+}
+foreach ($relative in @('Documentation\DriverProfiling.md','Documentation\DriverCapabilityMatrix.md',
+                        'Benchmarks\DriverReplay.ps1','include\titan\TitanDriver.h')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage $relative) -PathType Leaf)) {
+        throw "The staged package is missing $relative. Run cmake --install with the current build."
     }
 }
 
@@ -27,7 +34,7 @@ function Escape-Nsis([string] $value) {
 $install = [Collections.Generic.List[string]]::new()
 $remove = [Collections.Generic.List[string]]::new()
 $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($subdir in @('bin', 'Documentation', 'licenses')) {
+foreach ($subdir in @('bin', 'Documentation', 'licenses', 'include', 'Installer', 'Benchmarks', 'Validation')) {
     $payload = Join-Path $stage $subdir
     if (-not (Test-Path -LiteralPath $payload -PathType Container)) { continue }
     foreach ($item in (Get-ChildItem -LiteralPath $payload -File -Recurse | Sort-Object FullName)) {
@@ -49,6 +56,7 @@ foreach ($folder in ($directories | Sort-Object Length -Descending)) {
 }
 $definitions = @()
 if ($TestCertificate -and -not $DriverPackage) { throw 'A test certificate requires an embedded driver package.' }
+if ($WorkloadDriver -and -not $TestCertificate) { throw 'The workload fixture requires the test-signed installer edition.' }
 if ($DriverPackage) {
     $driver = (Resolve-Path -LiteralPath $DriverPackage).Path
     $preflight = 'verify'
@@ -57,11 +65,21 @@ if ($DriverPackage) {
         $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certFile)
         try {
             $untrustedRoot = [ComponentModel.Win32Exception]::new(-2146762487).Message
-            foreach ($name in @('TitanMonitor.sys', 'TitanMonitor.cat')) {
-                $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $driver $name)
+            $signedFiles = @((Join-Path $driver 'TitanMonitor.sys'), (Join-Path $driver 'TitanMonitor.cat'))
+            if ($WorkloadDriver) {
+                $workload = Get-Item -LiteralPath $WorkloadDriver
+                if ($workload.PSIsContainer -or $workload.Name -ine 'TitanWorkload.sys' -or
+                    ($workload.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'Select the regular test-signed TitanWorkload.sys fixture.'
+                }
+                $signedFiles += $workload.FullName
+                $definitions += ('!define TITAN_WORKLOAD_DRIVER "{0}"' -f (Escape-Nsis $workload.FullName))
+            }
+            foreach ($file in $signedFiles) {
+                $signature = Get-AuthenticodeSignature -LiteralPath $file
                 if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
                     ($signature.Status -ne 'Valid' -and $signature.StatusMessage -ne $untrustedRoot)) {
-                    throw "$name failed signature verification with the selected test certificate."
+                    throw "$file failed signature verification with the selected test certificate."
                 }
             }
             $cms = [Security.Cryptography.Pkcs.SignedCms]::new()

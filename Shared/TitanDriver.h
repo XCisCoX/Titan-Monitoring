@@ -19,6 +19,8 @@ typedef int32_t TITAN_INT32;
 #define TITAN_DRIVER_VERSION 1u
 #define TITAN_DRIVER_MAX_BATCH 128u
 #define TITAN_DRIVER_NAME_CHARS 256u
+#define TITAN_DRIVER_MODULE_LIMIT 2048u
+#define TITAN_DRIVER_MODULE_PATH 256u
 
 /* CTL_CODE with a vendor device type, METHOD_BUFFERED and both access bits. */
 #define TITAN_DRIVER_DEVICE_TYPE 0x8005u
@@ -27,6 +29,7 @@ typedef int32_t TITAN_INT32;
 #define TITAN_IOCTL_CONFIGURE TITAN_DRIVER_CTL(0x801u)
 #define TITAN_IOCTL_READ TITAN_DRIVER_CTL(0x802u)
 #define TITAN_IOCTL_TIMING TITAN_DRIVER_CTL(0x803u)
+#define TITAN_IOCTL_MODULES TITAN_DRIVER_CTL(0x804u)
 
 enum {
     TITAN_MASK_PROCESS = 1u << 0u,
@@ -98,6 +101,23 @@ typedef struct TITAN_DRIVER_TIMING {
     TITAN_UINT64 lifecycle_buffer_bytes;
 } TITAN_DRIVER_TIMING;
 
+typedef struct TITAN_DRIVER_MODULES {
+    TITAN_UINT32 version;
+    TITAN_UINT32 size;
+    TITAN_UINT32 count;
+    TITAN_UINT32 entry_size;
+    TITAN_UINT64 first_qpc;
+    TITAN_UINT64 last_qpc;
+} TITAN_DRIVER_MODULES;
+
+typedef struct TITAN_DRIVER_MODULE {
+    TITAN_UINT64 base;
+    TITAN_UINT32 image_size;
+    TITAN_UINT16 path_bytes;
+    TITAN_UINT16 reserved;
+    char path[TITAN_DRIVER_MODULE_PATH];
+} TITAN_DRIVER_MODULE;
+
 typedef struct TITAN_DRIVER_EVENT {
     TITAN_UINT64 qpc;
     TITAN_UINT64 sequence;
@@ -126,6 +146,8 @@ typedef struct TITAN_DRIVER_EVENT {
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_REQUEST) == 16, "TITAN request ABI");
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_HEALTH) == 104, "TITAN health ABI");
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_BATCH) == 32, "TITAN batch header ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_MODULES) == 32, "TITAN module snapshot header ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_MODULE) == 272, "TITAN module snapshot entry ABI");
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_EVENT) == 592, "TITAN event ABI");
 TITAN_DRIVER_ASSERT(offsetof(TITAN_DRIVER_EVENT, name) == 80, "TITAN name ABI");
 

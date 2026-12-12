@@ -1,12 +1,14 @@
 #include "Collector/Trace.hpp"
 #include "SDK/TitanInstrumentation.hpp"
 #include "Shared/DriverForward.hpp"
+#include "Shared/Utf.hpp"
 #include "Service/LivePipe.hpp"
 #include "Service/PacketBroker.hpp"
 #include <evntrace.h>
 #include <psapi.h>
 #include <sddl.h>
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cwchar>
@@ -90,7 +92,7 @@ public:
         disconnect();
         if (registration_) EventUnregister(registration_);
     }
-    void poll() {
+    void poll(titan::LivePipe& feed) {
         const bool connecting = handle_ == INVALID_HANDLE_VALUE;
         if (handle_ == INVALID_HANDLE_VALUE) {
             handle_ = CreateFileW(TITAN_DRIVER_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE, 0,
@@ -109,6 +111,8 @@ public:
             return;
         }
         if (connecting) {
+            module_query_supported_ = true;
+            inventory_due_ = true;
             request.version = TITAN_DRIVER_VERSION;
             request.arg = response.available_mask & (TITAN_MASK_PROCESS | TITAN_MASK_THREAD | TITAN_MASK_IMAGE);
             if (!DeviceIoControl(handle_, TITAN_IOCTL_CONFIGURE, &request, sizeof(request),
@@ -130,6 +134,15 @@ public:
                 TITAN_COUNTER("Monitor lifecycle buffer bytes", timing.lifecycle_buffer_bytes);
             }
         }
+        inventory_due_ |= feed.take_inventory_request();
+        const auto now = GetTickCount64();
+        if (module_query_supported_ && now >= next_inventory_ && (inventory_due_ || now >= refresh_inventory_)) {
+            next_inventory_ = now + 5000;
+            if (inventory(feed, response.qpc_now, response.qpc_frequency)) {
+                refresh_inventory_ = now + 30000;
+                inventory_due_ = false;
+            }
+        }
         TITAN_COUNTER("Driver available category mask", response.available_mask);
         TITAN_COUNTER("Driver queued records", response.queued);
         TITAN_COUNTER("Driver queue capacity", response.capacity);
@@ -144,6 +157,55 @@ private:
         TITAN_DRIVER_BATCH header;
         std::array<TITAN_DRIVER_EVENT, TITAN_DRIVER_MAX_BATCH> events;
     };
+
+    struct ModuleBatch {
+        TITAN_DRIVER_MODULES header;
+        std::array<TITAN_DRIVER_MODULE, TITAN_DRIVER_MODULE_LIMIT> entries;
+    };
+
+    bool inventory(titan::LivePipe& feed, std::uint64_t prior_qpc, std::uint64_t frequency) {
+        if (!module_batch_) module_batch_ = std::make_unique<ModuleBatch>();
+        static_assert(offsetof(ModuleBatch, entries) == sizeof(TITAN_DRIVER_MODULES));
+        TITAN_DRIVER_REQUEST request{TITAN_DRIVER_VERSION, sizeof(request), TITAN_DRIVER_MODULE_LIMIT, 0};
+        DWORD received{};
+        if (!DeviceIoControl(handle_, TITAN_IOCTL_MODULES, &request, sizeof(request),
+                module_batch_.get(), sizeof(ModuleBatch), &received, nullptr)) {
+            const auto code = GetLastError();
+            if (code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED) module_query_supported_ = false;
+            TITAN_COUNTER("Monitor module snapshot status", code);
+            return false;
+        }
+        const auto& header = module_batch_->header;
+        if (received < sizeof(header) || header.version != TITAN_DRIVER_VERSION || header.size != sizeof(header) ||
+            header.entry_size != sizeof(TITAN_DRIVER_MODULE) || header.count > TITAN_DRIVER_MODULE_LIMIT ||
+            received != sizeof(header) + header.count * header.entry_size || header.first_qpc < prior_qpc ||
+            header.last_qpc < header.first_qpc || header.last_qpc > INT64_MAX ||
+            !frequency || header.last_qpc - header.first_qpc > frequency) return false;
+        std::vector<titan::Event> images;
+        images.reserve(header.count);
+        for (std::uint32_t index = 0; index < header.count; ++index) {
+            const auto& entry = module_batch_->entries[index];
+            // A shrinking kernel list may leave zeroed records in the returned capacity.
+            if (!entry.base && !entry.image_size && !entry.path_bytes) continue;
+            if (!entry.base || !entry.image_size || !entry.path_bytes || entry.reserved ||
+                entry.path_bytes > sizeof(entry.path) || entry.image_size - 1 > UINT64_MAX - entry.base) return false;
+            titan::Event image;
+            image.kind = titan::Kind::image_load;
+            image.pid = 0;
+            image.rundown = true;
+            image.has_value = true;
+            image.value = entry.image_size;
+            image.address = entry.base;
+            image.name = titan::ansi_utf8({entry.path, entry.path_bytes});
+            if (image.name.empty()) return false;
+            images.push_back(std::move(image));
+        }
+        if (images.empty()) return false;
+        std::ranges::sort(images, {}, &titan::Event::address);
+        if (std::ranges::adjacent_find(images, {}, &titan::Event::address) != images.end()) return false;
+        feed.submit_modules(static_cast<std::int64_t>(header.last_qpc), std::move(images));
+        return true;
+    }
 
     void disconnect() {
         if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
@@ -183,6 +245,9 @@ private:
     HANDLE handle_{INVALID_HANDLE_VALUE};
     REGHANDLE registration_{};
     Batch batch_{};
+    std::unique_ptr<ModuleBatch> module_batch_;
+    bool module_query_supported_{true}, inventory_due_{true};
+    ULONGLONG next_inventory_{}, refresh_inventory_{};
     std::uint64_t forward_failed_{};
     std::uint64_t forwarded_bytes_{};
 };
@@ -212,6 +277,7 @@ DWORD run_service() {
     std::atomic_uint64_t count{};
     status(SERVICE_RUNNING);
     std::jthread monitor([&](std::stop_token abort) {
+        try {
         DriverHealth driver;
         while (!abort.stop_requested() && WaitForSingleObject(stop_event, 1000) == WAIT_TIMEOUT) {
             TITAN_COUNTER("Collector delivered events", count.load(std::memory_order_relaxed));
@@ -229,7 +295,12 @@ DWORD run_service() {
                 TITAN_COUNTER("Collector kernel cumulative 100ns", ticks(kernel));
                 TITAN_COUNTER("Collector user cumulative 100ns", ticks(user));
             }
-            driver.poll();
+            driver.poll(feed);
+        }
+        } catch (...) {
+            TITAN_EVENT("Service monitoring worker failed");
+            // Keep the ETW session available until SCM requests shutdown.
+            while (!abort.stop_requested() && WaitForSingleObject(stop_event, 1000) == WAIT_TIMEOUT) {}
         }
         stop.request_stop();
     });

@@ -30,21 +30,31 @@ struct Latency {
     std::uint64_t count{}, timed{};
     double total{}, maximum{};
     RecentValues recent;
-    void add(std::optional<double> duration) {
+    std::optional<double> maximum_seconds;
+    std::optional<std::uint64_t> maximum_rva;
+    std::uint32_t maximum_cpu{unknown_id};
+    void add(std::optional<double> duration, double time, std::optional<std::uint64_t> rva = {},
+             std::uint32_t cpu = unknown_id) {
         ++count;
         if (!duration || !std::isfinite(*duration) || *duration < 0) return;
+        if (!timed || *duration > maximum) {
+            maximum = *duration;
+            maximum_seconds = time;
+            maximum_rva = rva;
+            maximum_cpu = cpu;
+        }
         ++timed;
         total += *duration;
-        maximum = (std::max)(maximum, *duration);
         recent.add(*duration);
     }
     DriverLatency summarize() const {
-        return {count, timed, total, maximum, recent.summarize(), recent.values.size()};
+        return {count, timed, total, maximum, recent.summarize(), recent.values.size(),
+            maximum_seconds, maximum_rva, maximum_cpu};
     }
 };
 
 struct Bin {
-    std::uint64_t samples{}, weighted{}, allocated{}, freed{};
+    std::uint64_t samples{}, weighted{}, allocated{}, freed{}, allocations{}, frees{};
     double cpu{}, dpc{}, isr{};
     std::uint32_t processors{};
 };
@@ -60,6 +70,8 @@ struct Driver {
     Latency dpc, isr, irp;
     std::map<std::uint16_t, std::uint64_t> major;
     std::map<std::uint16_t, std::uint64_t> pmc;
+    std::map<std::pair<bool, HotspotKey>, DriverInterruptRoutine> routines;
+    std::map<std::uint32_t, std::array<double, 2>> interrupt_processors;
     std::set<std::uint32_t> threads;
     std::map<std::uint32_t, std::uint64_t> processors;
     std::map<HotspotKey, DriverHotspot> hotspots;
@@ -67,6 +79,7 @@ struct Driver {
     DriverPool pool;
     std::array<std::uint64_t, 3> outstanding{};
     std::map<std::uint32_t, DriverTag> tags;
+    std::deque<DriverPoolEvent> pool_events;
     RecentValues sizes, lifetimes;
 };
 
@@ -74,8 +87,9 @@ struct Allocation {
     std::int64_t raw{};
     double allocated{};
     std::optional<double> freed;
-    std::uint64_t bytes{};
-    std::uint32_t tag{}, type{};
+    std::int64_t free_raw{};
+    std::uint64_t bytes{}, caller_rva{};
+    std::uint32_t tag{}, type{}, tid{unknown_id}, cpu{unknown_id}, free_tid{unknown_id}, free_cpu{unknown_id};
     Driver* owner{};
     bool discarded{};
 };
@@ -141,7 +155,7 @@ struct DriverProfiler::Impl {
     std::map<std::pair<std::uint64_t, std::uint64_t>, Dispatch> dispatches;
     std::uint64_t samples{}, kernel{}, unknown{}, pool_records{}, irp_records{};
     std::uint64_t pool_unknown{}, unmatched_frees{}, unmatched_returns{}, drops{};
-    std::uint64_t interval{}, lost_events{}, lost_buffers{}, delivery_lost{};
+    std::uint64_t interval{}, last_interval{}, lost_events{}, lost_buffers{}, delivery_lost{}, ambiguous_stacks{};
     std::uint32_t processors{};
     std::int64_t watermark{}, interval_raw{};
     double first{}, last{};
@@ -168,7 +182,8 @@ struct DriverProfiler::Impl {
             auto& previous = *prior->second;
             if (previous.active) --previous.active;
             if (previous.image && previous.image->base == event.address) {
-                if (!image && event.kind == Kind::image_unload && !event.rundown) {
+                if (!image && event.kind == Kind::image_unload && !event.rundown &&
+                    (event.source_flags & reconciled_image_flag) == 0) {
                     previous.image->unload_seconds = event.seconds;
                     previous.image->end_raw = event.raw;
                     if (!previous.active && previous.pool.allocations)
@@ -209,6 +224,7 @@ struct DriverProfiler::Impl {
                 else if (at->processors != processors) at->processors = 0;
             }
         }
+        if (event.tid == 0) return; // Windows idle thread costs do not belong to an image.
         if (!leaf) {
             if (observation.module.empty()) ++unknown;
             return;
@@ -233,23 +249,54 @@ struct DriverProfiler::Impl {
                     observation.module_rva, false);
     }
 
-    void interrupt(const Event& event, Driver* driver) {
+    void interrupt(const Event& event, const Observation& observation, Driver* driver) {
         if (event.has_duration) interrupts = true;
         if (!driver) return;
-        auto& latency = event.kind == Kind::dpc ? driver->dpc : driver->isr;
-        latency.add(event.has_duration ? std::optional(event.duration_seconds) : std::nullopt);
-        if (event.has_duration)
+        const bool dpc = event.kind == Kind::dpc;
+        auto& latency = dpc ? driver->dpc : driver->isr;
+        const auto mapped = observation.module_size > observation.module_rva && observation.module_size <= UINT32_MAX;
+        const bool timed = event.has_duration && std::isfinite(event.duration_seconds) && event.duration_seconds >= 0;
+        latency.add(timed ? std::optional(event.duration_seconds) : std::nullopt, event.seconds,
+            mapped ? std::optional(observation.module_rva) : std::nullopt, event.cpu);
+        if (mapped) {
+            const auto size = static_cast<std::uint32_t>(observation.module_size);
+            const auto key = std::pair{dpc, HotspotKey{observation.module_stamp, size, observation.module_rva}};
+            if (driver->routines.size() < detail_limit || driver->routines.contains(key)) {
+                auto& routine = driver->routines.try_emplace(key, DriverInterruptRoutine{
+                    dpc, observation.module_stamp, size, observation.module_rva}).first->second;
+                ++routine.events;
+                if (timed) {
+                    ++routine.timed;
+                    routine.seconds += event.duration_seconds;
+                }
+            } else ++driver->dropped;
+        }
+        if (timed) {
+            if (event.cpu != unknown_id && event.cpu < 4096)
+                driver->interrupt_processors[event.cpu][dpc ? 0 : 1] += event.duration_seconds;
             if (auto* at = bin(driver->bins, event.seconds)) {
-                auto& elapsed = event.kind == Kind::dpc ? at->dpc : at->isr;
+                auto& elapsed = dpc ? at->dpc : at->isr;
                 elapsed += event.duration_seconds;
             }
+        }
     }
 
     void freed(Driver& owner, const Allocation& allocation) {
         ++owner.pool.frees;
         owner.pool.bytes_freed += allocation.bytes;
-        if (auto* at = bin(owner.bins, *allocation.freed)) at->freed += allocation.bytes;
+        if (auto* at = bin(owner.bins, *allocation.freed)) {
+            at->freed += allocation.bytes;
+            ++at->frees;
+        }
         owner.lifetimes.add(*allocation.freed - allocation.allocated);
+        pool_event(owner, {allocation.free_raw, *allocation.freed, *allocation.freed - allocation.allocated,
+            allocation.bytes, allocation.caller_rva, allocation.tag, allocation.type,
+            allocation.free_tid, allocation.free_cpu, false});
+    }
+
+    static void pool_event(Driver& owner, const DriverPoolEvent& event) {
+        if (owner.pool_events.size() == 128) owner.pool_events.pop_front();
+        owner.pool_events.push_back(event);
     }
 
     void remove_outstanding(Driver& owner, const Allocation& allocation) {
@@ -268,6 +315,9 @@ struct DriverProfiler::Impl {
                 event.seconds < prior->second->allocated) { ++unmatched_frees; return; }
             auto& allocation = *prior->second;
             allocation.freed = event.seconds;
+            allocation.free_raw = event.raw;
+            allocation.free_tid = event.tid;
+            allocation.free_cpu = event.cpu;
             if (allocation.owner) {
                 remove_outstanding(*allocation.owner, allocation);
                 freed(*allocation.owner, allocation);
@@ -290,6 +340,8 @@ struct DriverProfiler::Impl {
         allocation->bytes = event.value;
         allocation->tag = event.peer;
         allocation->type = event.source_flags;
+        allocation->tid = event.tid;
+        allocation->cpu = event.cpu;
         allocations.emplace(event.address, allocation);
         if (event.tid == unknown_id) { ++pool_unknown; return; }
         auto& join = joins[{event.raw, event.tid}];
@@ -308,7 +360,10 @@ struct DriverProfiler::Impl {
             const auto mapped = modules.resolve(address, allocation.raw);
             if (!mapped) break;
             if (allocator_image(mapped->image->path)) { seen_allocator = true; continue; }
-            if (seen_allocator && !shared_framework(mapped->image->path)) owner = driver_for(mapped->image->path);
+            if (seen_allocator && !shared_framework(mapped->image->path)) {
+                owner = driver_for(mapped->image->path);
+                allocation.caller_rva = mapped->rva;
+            }
             break;
         }
         if (!owner) { ++pool_unknown; return; }
@@ -318,7 +373,12 @@ struct DriverProfiler::Impl {
         pool.bytes_allocated += allocation.bytes;
         pool.largest = (std::max)(pool.largest, allocation.bytes);
         owner->sizes.add(static_cast<double>(allocation.bytes));
-        if (auto* at = bin(owner->bins, allocation.allocated)) at->allocated += allocation.bytes;
+        pool_event(*owner, {allocation.raw, allocation.allocated, {}, allocation.bytes,
+            allocation.caller_rva, allocation.tag, allocation.type, allocation.tid, allocation.cpu, true});
+        if (auto* at = bin(owner->bins, allocation.allocated)) {
+            at->allocated += allocation.bytes;
+            ++at->allocations;
+        }
         DriverTag* tag{};
         if (owner->tags.size() < detail_limit || owner->tags.contains(allocation.tag)) {
             tag = &owner->tags.try_emplace(allocation.tag, DriverTag{allocation.tag}).first->second;
@@ -375,8 +435,8 @@ struct DriverProfiler::Impl {
             }
             if (!join.ambiguous && join.target == StackJoin::Target::sample)
                 attribute_stack(join, at->first.first, modules);
-            if ((full && (observed_stack || join.target == StackJoin::Target::allocation)) || join.ambiguous)
-                ++drops;
+            if (join.ambiguous) ++ambiguous_stacks;
+            if (full && (observed_stack || join.target == StackJoin::Target::allocation)) ++drops;
             joins.erase(at);
         }
     }
@@ -404,7 +464,7 @@ struct DriverProfiler::Impl {
         }
         if (auto* owner = at->second.driver) {
             --owner->irp.count;
-            owner->irp.add(event.seconds - at->second.seconds);
+            owner->irp.add(event.seconds - at->second.seconds, event.seconds);
         }
         dispatches.erase(at);
     }
@@ -452,6 +512,11 @@ void DriverProfiler::consume(const Event& event, const Observation& observation,
         p.lifecycle(event, modules);
     const bool legacy_feed = !event.attributed_module.empty();
     Driver* owner = p.driver_for(observation.module);
+    if (!owner && event.attributed_kernel && legacy_feed && observation.module_size > observation.module_rva &&
+        p.drivers.size() < driver_limit) {
+        owner = &p.drivers[observation.module];
+        owner->uncertain = true;
+    }
     if (!observation.kernel_module &&
         !(legacy_feed && owner && owner->active && owner->image && owner->image->opaque &&
           owner->image->stamp == observation.module_stamp && owner->image->size == observation.module_size))
@@ -462,12 +527,13 @@ void DriverProfiler::consume(const Event& event, const Observation& observation,
             p.have_interval = true;
             p.interval_raw = event.raw;
             p.interval = event.has_value && event.value <= 10'000'000 ? event.value : 0;
+            if (p.interval) p.last_interval = p.interval;
             p.processors = event.peer == unknown_id ? 0 : event.peer;
         }
         break;
     case Kind::sample:
         p.cpu_sample(event, observation, owner);
-        if (event.address && event.tid != unknown_id) {
+        if (event.address && event.tid && event.tid != unknown_id) {
             auto& join = p.joins[{event.raw, event.tid}];
             join.ambiguous |= join.target != StackJoin::Target::none;
             if (!join.ambiguous) {
@@ -488,7 +554,7 @@ void DriverProfiler::consume(const Event& event, const Observation& observation,
         }
         break;
     case Kind::dpc:
-    case Kind::isr: p.interrupt(event, owner); break;
+    case Kind::isr: p.interrupt(event, observation, owner); break;
     case Kind::pool_allocate:
     case Kind::pool_free: p.pool(event, event.kind == Kind::pool_allocate); break;
     case Kind::irp_call:
@@ -519,9 +585,10 @@ DriverReport DriverProfiler::report(const TraceStats& trace) const {
     result.unmatched_frees = p.unmatched_frees;
     result.unmatched_returns = p.unmatched_returns;
     result.correlation_drops = p.drops;
+    result.ambiguous_stack_keys = p.ambiguous_stacks;
     result.partial = p.partial || p.drops || trace.events_lost || trace.buffers_lost ||
         trace.live_delivery_lost || trace.partial_recording || trace.retention_evicted;
-    result.sampling_interval_100ns = p.interval;
+    result.sampling_interval_100ns = p.last_interval;
     result.logical_processors = p.processors;
     const auto end = second(p.last);
     const auto begin = (std::max)(end - current_seconds, static_cast<std::int64_t>(std::ceil(p.first)));
@@ -550,6 +617,8 @@ DriverReport DriverProfiler::report(const TraceStats& trace) const {
         usage.dpc = driver.dpc.summarize();
         usage.isr = driver.isr.summarize();
         usage.irp = driver.irp.summarize();
+        for (const auto& [key, routine] : driver.routines) usage.interrupt_routines.push_back(routine);
+        usage.interrupt_processors.assign(driver.interrupt_processors.begin(), driver.interrupt_processors.end());
         usage.irp_major.assign(driver.major.begin(), driver.major.end());
         usage.pmc_sources.assign(driver.pmc.begin(), driver.pmc.end());
         usage.processors.assign(driver.processors.begin(), driver.processors.end());
@@ -559,6 +628,8 @@ DriverReport DriverProfiler::report(const TraceStats& trace) const {
         usage.pool.other = driver.outstanding[2];
         usage.pool.sizes = driver.sizes.summarize();
         usage.pool.lifetimes = driver.lifetimes.summarize();
+        usage.pool.recent_events.assign(driver.pool_events.begin(), driver.pool_events.end());
+        std::ranges::sort(usage.pool.recent_events, {}, &DriverPoolEvent::raw);
         if (const auto age = oldest.find(&driver); age != oldest.end()) usage.pool.oldest_seconds = age->second;
         for (const auto& [tag, totals] : driver.tags) usage.pool.tags.push_back(totals);
         for (const auto& [key, totals] : driver.hotspots) usage.hotspots.push_back(totals);
@@ -568,9 +639,11 @@ DriverReport DriverProfiler::report(const TraceStats& trace) const {
         std::int64_t weighted_bins{};
         std::vector<double> capacities;
         std::array<double, 3> growth{};
-        const auto history_begin = (std::max)(end - history_seconds, static_cast<std::int64_t>(std::ceil(p.first)));
-        for (auto time = history_begin; time < end && (driver.samples || driver.dpc.count ||
-                driver.isr.count || driver.pool.allocations); ++time) {
+        Bin window;
+        const bool has_activity = driver.samples || driver.dpc.count || driver.isr.count || driver.pool.allocations;
+        const auto history_begin = has_activity
+            ? (std::max)(end - history_seconds, static_cast<std::int64_t>(std::ceil(p.first))) : begin;
+        for (auto time = history_begin; time < end && (has_activity || usage.active); ++time) {
             const auto at = driver.bins.find(time);
             const auto total = p.system.find(time);
             const Bin empty;
@@ -580,6 +653,10 @@ DriverReport DriverProfiler::report(const TraceStats& trace) const {
                 usage.samples += value.samples;
                 usage.dpc_seconds += value.dpc;
                 usage.isr_seconds += value.isr;
+                window.allocated += value.allocated;
+                window.freed += value.freed;
+                window.allocations += value.allocations;
+                window.frees += value.frees;
             }
             const bool full_lifetime = usage.image && usage.image->first_seconds <= static_cast<double>(time) &&
                 (!usage.image->unload_seconds || *usage.image->unload_seconds >= time + 1) &&
@@ -598,10 +675,24 @@ DriverReport DriverProfiler::report(const TraceStats& trace) const {
                 growth[static_cast<std::size_t>((time - (end - 30)) / 10)] +=
                     static_cast<double>(value.allocated) - static_cast<double>(value.freed);
             usage.history.push_back({static_cast<double>(time), value.samples, denominator.samples, capacity,
-                value.dpc, value.isr, value.allocated, value.freed, value.allocated != 0 || value.freed != 0});
+                value.dpc, value.isr, value.allocated, value.freed, value.allocated != 0 || value.freed != 0,
+                denominator.samples && (value.samples || full_lifetime)});
         }
-        if (weighted_bins && weighted_bins == end - begin) usage.current_capacity = capacity_sum / weighted_bins;
+        if (weighted_bins) {
+            usage.current_capacity = capacity_sum / weighted_bins;
+            usage.capacity_window_seconds = static_cast<unsigned>(weighted_bins);
+        }
+        usage.sampled_window = result.delivered_samples &&
+            (usage.samples || (usage.active && usage.image && !usage.lifecycle_uncertain &&
+                usage.image->first_seconds <= static_cast<double>(begin)));
         usage.cpu_windows = distribution(std::move(capacities));
+        if (result.window_seconds && (window.allocations || window.frees)) {
+            usage.pool.allocated_per_second = window.allocated / result.window_seconds;
+            usage.pool.freed_per_second = window.freed / result.window_seconds;
+            usage.pool.allocations_per_second = window.allocations / result.window_seconds;
+            usage.pool.frees_per_second = window.frees / result.window_seconds;
+            usage.pool.net_bytes_per_second = *usage.pool.allocated_per_second - *usage.pool.freed_per_second;
+        }
         usage.pool.sustained_growth = !result.partial && usage.pool.oldest_seconds &&
             *usage.pool.oldest_seconds >= 30 && std::ranges::all_of(growth, [](double bytes) { return bytes > 0; });
         result.drivers.push_back(std::move(usage));

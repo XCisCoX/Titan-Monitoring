@@ -1,6 +1,7 @@
 #include "Session.hpp"
 #include "Collector/LiveFeed.hpp"
 #include "StorageEngine/Archive.hpp"
+#include "SDK/TitanInstrumentation.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,7 @@ public:
         }
         Row row{total_, event, correlation_.consume(event)};
         driver_profiler_.consume(event, row.observation, correlation_.kernel_images(), trace);
+        monitor(event, trace);
         constexpr std::size_t displayed_name_bytes = 768;
         constexpr std::size_t displayed_frames = 256;
         if (row.event.name.size() > displayed_name_bytes) {
@@ -111,6 +113,7 @@ public:
                 stats == disks_.end() ? 0. : stats->second[1]});
         }
         result->driver_profile = driver_profiler_.report(trace);
+        result->monitoring = monitoring_;
         result->rows.assign(rows_.begin(), rows_.end());
         std::sort(result->rows.begin(), result->rows.end(), [](const Row& a, const Row& b) {
             const auto time_a = std::isfinite(a.event.seconds) ? a.event.seconds : 0.0;
@@ -125,6 +128,39 @@ public:
     }
 
 private:
+    struct Counter {
+        std::optional<std::pair<double, std::uint64_t>> previous;
+        std::optional<double> add(double time, std::uint64_t value) {
+            std::optional<double> rate;
+            if (previous && time > previous->first && value >= previous->second)
+                rate = (value - previous->second) / (time - previous->first);
+            previous = std::pair{time, value};
+            return rate;
+        }
+    };
+
+    void monitor(const Event& event, const TraceStats& trace) {
+        if (event.kind != Kind::custom || !event.has_value || event.provider != instrumentation::provider ||
+            trace.service_pid == unknown_id || event.pid != trace.service_pid) return;
+        if (event.name == "Collector working set") monitoring_.service_working_set = event.value;
+        else if (event.name == "Collector private bytes") monitoring_.service_private_bytes = event.value;
+        else if (event.name == "Collector delivered events")
+            monitoring_.events_per_second = delivery_.add(event.seconds, event.value);
+        else if (event.name == "Collector kernel cumulative 100ns") service_kernel_ = event.value;
+        else if (event.name == "Collector user cumulative 100ns" && service_kernel_ &&
+                 trace.logical_processors && event.value <= UINT64_MAX - *service_kernel_) {
+            if (auto rate = service_cpu_.add(event.seconds, *service_kernel_ + event.value))
+                monitoring_.service_cpu_pct = *rate / (100'000. * trace.logical_processors);
+            else monitoring_.service_cpu_pct.reset();
+            service_kernel_.reset();
+        } else if (event.name == "Monitor lifecycle buffer bytes") monitoring_.driver_buffer_bytes = event.value;
+        else if (event.name == "Monitor driver initialization ticks") monitoring_.driver_initialization_ticks = event.value;
+        else if (event.name == "Driver full drops") monitoring_.driver_full_drops = event.value;
+        else if (event.name == "Driver contention drops") monitoring_.driver_busy_drops = event.value;
+        else if (event.name == "Driver cumulative batch bytes")
+            monitoring_.driver_bytes_per_second = driver_bytes_.add(event.seconds, event.value);
+    }
+
     void retain_network(const Event& event) {
         while (!network_.empty() && network_.front().seconds < last_ - 60.) {
             network_trimmed_ = std::max(network_trimmed_, network_.front().seconds);
@@ -155,6 +191,9 @@ private:
     }
 
     std::deque<Row> rows_;
+    MonitoringHealth monitoring_;
+    std::optional<std::uint64_t> service_kernel_;
+    Counter service_cpu_, delivery_, driver_bytes_;
     DriverProfiler driver_profiler_;
     std::deque<NetworkPoint> network_;
     std::deque<ProcessDiskPoint> process_disks_;

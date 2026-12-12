@@ -52,6 +52,12 @@ struct ProcessDiskPoint {
     bool write{};
 };
 
+struct MonitoringHealth {
+    std::optional<double> service_cpu_pct, events_per_second, driver_bytes_per_second;
+    std::optional<std::uint64_t> service_working_set, service_private_bytes,
+        driver_buffer_bytes, driver_full_drops, driver_busy_drops, driver_initialization_ticks;
+};
+
 struct Snapshot {
     std::vector<Row> rows;
     std::vector<Bucket> buckets;
@@ -60,6 +66,7 @@ struct Snapshot {
     double process_disk_retained_from{};
     std::vector<DiskRate> disks;
     DriverReport driver_profile;
+    MonitoringHealth monitoring;
     double network_retained_from{};
     std::array<std::uint64_t, track_count> counts{};
     TraceStats trace{};

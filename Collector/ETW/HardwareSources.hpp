@@ -8,4 +8,5 @@ struct HardwareSource {
     std::string name;
 };
 DWORD query_hardware_sources(std::vector<HardwareSource>&);
+std::uint32_t query_time_profile_interval() noexcept;
 }

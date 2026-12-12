@@ -1,4 +1,5 @@
 #include "Collector/ETW/Decode.hpp"
+#include "Collector/ETW/HardwareSources.hpp"
 #include <objbase.h>
 #include <algorithm>
 #include <cstddef>
@@ -113,6 +114,8 @@ struct Receiver {
     TRACEHANDLE session{};
     bool ambiguous_legacy_cpu{};
     std::uint32_t logical_processors{};
+    std::uint32_t queried_interval{};
+    bool have_interval{};
     bool first{true};
     bool failed{};
     ULONGLONG next_query{};
@@ -176,8 +179,25 @@ void WINAPI receive(PEVENT_RECORD record) noexcept {
         if (event.raw < receiver.latest) ++stats.out_of_order;
         receiver.latest = (std::max)(receiver.latest, event.raw);
         event.seconds = elapsed(stats.origin, event.raw, stats.clock_frequency);
-        if (event.kind == Kind::profile_interval)
+        if (event.kind == Kind::profile_interval) {
             event.peer = receiver.logical_processors ? receiver.logical_processors : unknown_id;
+            receiver.have_interval = true;
+        }
+        if (event.kind == Kind::sample && receiver.queried_interval && !receiver.have_interval) {
+            Event config;
+            config.kind = Kind::profile_interval;
+            config.provider = performance_provider;
+            config.opcode = 73;
+            config.version = 2;
+            config.has_value = true;
+            config.value = receiver.queried_interval;
+            config.peer = receiver.logical_processors ? receiver.logical_processors : unknown_id;
+            config.raw = event.raw;
+            config.seconds = event.seconds;
+            config.name = "Time-source interval queried at trace startup";
+            receiver.have_interval = true;
+            receiver.push(std::move(config));
+        }
         if ((event.kind == Kind::dpc || event.kind == Kind::isr || event.kind == Kind::driver) &&
             stats.clock_type == 1 &&
             event.related_raw > 0 && event.related_raw <= event.raw) {
@@ -376,6 +396,9 @@ DWORD run_trace(const TraceOptions& options, const std::function<void(const Even
             const auto status = EnableTraceEx2(session.id, &provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                 TRACE_LEVEL_VERBOSE, 0, 0, 0, nullptr);
             if (status != ERROR_SUCCESS) return status;
+        }
+        if (options.system && (flags(options) & EVENT_TRACE_FLAG_PROFILE)) {
+            receiver.queried_interval = query_time_profile_interval();
         }
     } else {
         stats.events_lost = file.LogfileHeader.EventsLost;

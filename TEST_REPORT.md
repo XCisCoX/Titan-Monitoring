@@ -24,3 +24,14 @@ The standard WDK MSBuild solution and GitHub Actions workflow were authored loca
 
 On an isolated VM, use a properly signed package and run `TitanDriverProtocolTests --live` as LocalSystem while the collector service is stopped. Exercise repeated disconnect, service restart and unload under Driver Verifier. Collect parallel traces from WPA/WPR and TITAN for controlled workloads and compare time intervals, counts, attribution and overhead before marking the relevant phases complete.
 
+## Driver profiling validation
+
+- The x64 Release build and all eight CTest checks passed. Driver profiler cases exercise module lifetimes and address reuse, malformed buffers, CPU normalization, recursive stack deduplication, allocation/free correlation, interrupt timing, dispatch pairing and PMC attribution.
+- The Windows 11 build 22000 PerfView ETL replayed 418,366 records, with zero malformed records and zero reported ETW losses. The profiling replay identified 1,602 exclusive samples for the kernel image and 137 for NTFS. It reported 72 ambiguous stack keys and excluded them from stack correlation. No time-profile interval was available in that recording.
+- Native ETL replay and normalized schema 5 archive replay produced matching profile observations. The same build replayed an existing schema 4 archive successfully. The unelevated dashboard opened the kernel image inspector from the real ETL and passed its attribution check.
+- WDK 26100 and MSVC 14.44 compiled and linked the updated production driver and the independent workload fixture with warnings as errors. Inf2Cat produced the Windows 10/11 x64 catalog. Current-user test signing created signed SYS and catalog files for the development setup package. The new drivers were not loaded in this session.
+- The installed previous service feed connected as a standard user but delivered no kernel image inventory during the probe after prior ETW loss. The shell lacked system ETW controller privileges. The new LocalSystem module-snapshot recovery path requires live testing with the updated signed package. Windows reported no hardware sources through the local discovery API.
+- WPR/WPA, PoolMon, WinDbg, LatencyMon and Driver Verifier comparisons, loss recovery under stress, sleep/resume, low-memory and cross-version validation remain open.
+
+The Drivers CPU update resolved the live Windows profiling interval using the installed service connection and a read-only system query. A five-second window produced CPU estimates for 193 images on the two-logical-processor test host. The kernel image registered 4.96% while idle thread samples were excluded from driver totals. The unload path checks the selected service through SCM and requests user-approved elevation if required. Arbitrary driver removal remains outside Windows service control.
+

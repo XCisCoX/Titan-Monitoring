@@ -15,3 +15,14 @@ To reproduce the offline measurement, download and extract the [Microsoft PerfVi
 
 WPA/WPR ground-truth comparisons, live telemetry completeness, monitor CPU overhead, dashboard frame rate, high-IRQL overhead and maximum sustained throughput require a controlled capture environment and remain unmeasured.
 
+## Driver profiling replay benchmark
+
+The Windows 10 22H2 x64 test host exposed two logical processors. Five alternating pairs replayed the same 418,366-record ETL, following one cache warmup. The input was 15,868,175 bytes with SHA-256 `5876415dbc49e6b86bd96906e77a2237deced01a8841684644f3bd303a1cf812`.
+
+| Replay configuration | Median wall time | Median process CPU time |
+|---|---:|---:|
+| Baseline trace summary | 927.07 ms | 468.75 ms |
+| Driver profile JSON | 893.51 ms | 484.38 ms |
+
+The profile emitted 201,834 characters of JSON per run. CPU time differed by approximately one scheduler accounting tick at the median. Wall and CPU ranges overlapped. Reproduce the alternating runs with `Benchmarks\DriverReplay.ps1 -Collector <TitanCLI.exe> -Trace <source.etl>`. The clean-system live Lightweight overhead target remains unverified. The local token returned Windows status 5 when starting a system logger.
+

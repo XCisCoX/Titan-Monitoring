@@ -1,5 +1,6 @@
 #include "Dashboard/DriverProfileView.hpp"
 #include "Dashboard/DriverIdentity.hpp"
+#include "Dashboard/Native.hpp"
 #include "Collector/SymbolEngine/Symbols.hpp"
 #include "Collector/ETW/HardwareSources.hpp"
 
@@ -10,8 +11,11 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iomanip>
 #include <limits>
+#include <ranges>
 #include <set>
 #include <tuple>
 
@@ -45,37 +49,59 @@ void latency(const char* label, const DriverLatency& value) {
     ImGui::PopID();
 }
 
-void history(const DriverUsage& driver, bool interrupts) {
+bool history(const DriverUsage& driver, bool interrupts, bool overview = false) {
     if (driver.history.empty() ||
-        (!interrupts && !std::ranges::any_of(driver.history, [](const auto& bin) { return bin.delivered != 0; })) ||
-        (interrupts && !driver.dpc.timed && !driver.isr.timed)) return;
+        (!interrupts && !std::ranges::any_of(driver.history, &DriverCpuPoint::sample_coverage)) ||
+        (interrupts && !driver.dpc.timed && !driver.isr.timed)) return false;
     std::array<double, 120> time{}, a{}, b{};
-    const auto count = (std::min)(driver.history.size(), time.size());
+    const auto count = (std::min)(driver.history.size(), overview ? std::size_t{60} : time.size());
+    const auto jump = driver.history.size() - count;
     const auto nan = std::numeric_limits<double>::quiet_NaN();
+    bool capacity{};
     for (std::size_t i = 0; i < count; ++i) {
-        const auto& point = driver.history[i];
+        const auto& point = driver.history[jump + i];
         time[i] = point.second + .5;
         if (interrupts) {
             a[i] = point.dpc_seconds ? point.dpc_seconds * 1000. : nan;
             b[i] = point.isr_seconds ? point.isr_seconds * 1000. : nan;
         } else {
             a[i] = point.capacity_percent.value_or(nan);
-            b[i] = point.delivered && point.samples ? 100. * point.samples / point.delivered : nan;
+            capacity |= point.capacity_percent.has_value();
+            b[i] = point.sample_coverage ? 100. * point.samples / point.delivered : nan;
         }
     }
-    if (ImPlot::BeginPlot(interrupts ? "##interrupts" : "##cpu", ImVec2(-1, 200))) {
-        ImPlot::SetupAxes("Trace time (s)", interrupts ? "Observed time (ms)" : "%");
-        ImPlot::PlotLine(interrupts ? "DPC" : "System capacity estimate", time.data(), a.data(), static_cast<int>(count));
-        ImPlot::PlotLine(interrupts ? "ISR" : "Delivered sample share", time.data(), b.data(), static_cast<int>(count));
+    if (ImPlot::BeginPlot(interrupts ? "##interrupts" : "##cpu", ImVec2(-1, overview ? 235.f : 200.f))) {
+        ImPlot::SetupAxes(overview ? "Time relative to latest sample (s)" : "Trace time (s)", interrupts ? "Observed time (ms)" : "%");
+        if (overview) {
+            double peak{};
+            const auto newest = time[count - 1];
+            std::optional<double> first;
+            for (std::size_t i = 0; i < count; ++i) {
+                const double value = capacity ? a[i] : b[i];
+                time[i] -= newest;
+                if (std::isfinite(value)) {
+                    if (!first) first = time[i];
+                    peak = (std::max)(peak, value);
+                }
+            }
+            ImPlot::SetupAxisLimits(ImAxis_X1, (std::min)(-4., first.value_or(time.front()) - .5), .5, ImPlotCond_Always);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, 0., std::clamp(peak * 1.20, .25, 100.), ImPlotCond_Always);
+        }
+        if (interrupts || capacity)
+            ImPlot::PlotLine(interrupts ? "DPC" : "CPU usage", time.data(), a.data(), static_cast<int>(count));
+        if (interrupts || !overview || !capacity)
+            ImPlot::PlotLine(interrupts ? "ISR" : "Sample share", time.data(), b.data(), static_cast<int>(count));
         ImPlot::EndPlot();
     }
+    return true;
 }
 
 void cpu(const DriverUsage& driver, const DriverReport& report) {
     if (driver.current_capacity)
-        ImGui::Text("Current system capacity estimate  %.3f%%", *driver.current_capacity);
+        ImGui::Text("CPU usage  %.3f%% of system capacity · %u seconds of coverage",
+            *driver.current_capacity, driver.capacity_window_seconds);
     else ImGui::TextDisabled("System capacity estimate unavailable for the current window");
-    if (report.delivered_samples && (driver.samples || driver.active)) ImGui::Text(
+    if (driver.sampled_window) ImGui::Text(
         "Delivered sample share  %.3f%% · %llu / %llu records in %.0f s",
         100. * driver.samples / report.delivered_samples, number(driver.samples),
         number(report.delivered_samples), report.window_seconds);
@@ -107,6 +133,71 @@ void cpu(const DriverUsage& driver, const DriverReport& report) {
     }
 }
 
+std::string value_text(double value, const char* format) {
+    char text[48]{};
+    std::snprintf(text, sizeof(text), format, value);
+    return text;
+}
+
+void overview_card(const char* label, const std::string& value, const std::string& context) {
+    ImGui::TableNextColumn();
+    const bool shown = ImGui::BeginChild(label, ImVec2(0, 84), ImGuiChildFlags_Borders,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (shown) {
+        ImGui::TextDisabled("%s", label);
+        ImGui::SetWindowFontScale(1.35f);
+        ImGui::TextUnformatted(value.c_str());
+        ImGui::SetWindowFontScale(1.f);
+        ImGui::TextDisabled("%s", context.c_str());
+    }
+    ImGui::EndChild();
+}
+
+void overview(const DriverUsage& driver, const DriverReport& report, const DriverUsage* service) {
+    const auto status = driver.lifecycle_uncertain ? "Status uncertain" :
+        (driver.active || service ? "Loaded" : driver.image && driver.image->unload_seconds ? "Unloaded" : "Status unavailable");
+    ImGui::TextUnformatted(status);
+    if (service && !service->service_name.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|  %s", service->service_name.c_str());
+    }
+    if (report.partial) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|  Partial capture");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Loss or correlation limits affected this trace.");
+    }
+    const auto cols = ImGui::GetContentRegionAvail().x >= 720.f ? 4 : 2;
+    if (ImGui::BeginTable("summary", cols, ImGuiTableFlags_SizingStretchSame)) {
+        overview_card("CPU usage", driver.current_capacity
+                ? (driver.current_capacity.value() > 0 && driver.current_capacity.value() < .01
+                    ? "<0.01%" : value_text(*driver.current_capacity, "%.2f%%"))
+                : "N/A",
+            driver.current_capacity ? std::to_string(driver.capacity_window_seconds) + " s of sampled activity" : "Awaiting interval and samples");
+        overview_card("CPU samples", driver.sampled_window ? std::to_string(driver.samples) : "N/A",
+            report.window_seconds > 0 ? value_text(report.window_seconds, "Latest %.0f s") : "Awaiting samples");
+        const auto& pool = driver.pool;
+        const auto has_pool = pool.allocations != 0;
+        overview_card("Outstanding pool", has_pool ? value_text((pool.paged + pool.nonpaged + pool.other) / 1024., "%.1f KiB") : "N/A",
+            has_pool ? "Tracked allocations" : "Pool data unavailable");
+        const auto p99 = driver.dpc.recent ? std::optional(driver.dpc.recent->p99)
+            : driver.isr.recent ? std::optional(driver.isr.recent->p99) : std::nullopt;
+        overview_card("Interrupt P99", p99 ? value_text(*p99 * 1e6, "%.1f µs") : "N/A",
+            p99 ? (driver.dpc.recent ? "DPC duration" : "ISR duration") : "No timed events");
+        ImGui::EndTable();
+    }
+    ImGui::SeparatorText("CPU history");
+    if (!history(driver, false, true)) ImGui::TextDisabled("CPU activity will appear as samples arrive.");
+    if (driver.estimated_cpu_seconds || driver.image) {
+        ImGui::SeparatorText("Selected image");
+        if (driver.image) ImGui::Text("Mapped size   %.2f MiB", driver.image->size / 1048576.);
+        if (driver.estimated_cpu_seconds) ImGui::Text("Estimated CPU time   %.3f s", *driver.estimated_cpu_seconds);
+        if (driver.image && !driver.image->rundown) {
+            const auto end = driver.image->unload_seconds.value_or(report.observed_end);
+            ImGui::Text("Observed uptime   %.2f s", (std::max)(0., end - driver.image->first_seconds));
+        }
+    }
+}
+
 void memory(const DriverUsage& driver, const DriverReport& report) {
     if (driver.image) ImGui::Text("Mapped image  %llu bytes", number(driver.image->size));
     ImGui::TextDisabled("Resident image bytes and locked memory unavailable");
@@ -123,6 +214,12 @@ void memory(const DriverUsage& driver, const DriverReport& report) {
     ImGui::Text("Observed peak  %llu B · largest allocation  %llu B", number(pool.peak), number(pool.largest));
     ImGui::Text("Allocated  %llu B / %llu · matched frees  %llu B / %llu",
         number(pool.bytes_allocated), number(pool.allocations), number(pool.bytes_freed), number(pool.frees));
+    if (pool.allocations_per_second) {
+        ImGui::Text("%.2f allocations/s · %.2f frees/s over %.0f s",
+            *pool.allocations_per_second, *pool.frees_per_second, report.window_seconds);
+        ImGui::Text("%.0f B/s allocated · %.0f B/s freed · %+.0f B/s net",
+            *pool.allocated_per_second, *pool.freed_per_second, *pool.net_bytes_per_second);
+    }
     if (pool.oldest_seconds) ImGui::Text("Oldest outstanding  %.3f s", *pool.oldest_seconds);
     if (pool.observed_outstanding_at_unload)
         ImGui::Text("Last observed unload  %llu B outstanding", number(*pool.observed_outstanding_at_unload));
@@ -147,6 +244,23 @@ void memory(const DriverUsage& driver, const DriverReport& report) {
             ImGui::TableNextColumn(); ImGui::Text("%llu", number(tag.allocations));
             ImGui::TableNextColumn(); ImGui::Text("%llu", number(tag.allocated));
             ImGui::TableNextColumn(); ImGui::Text("%llu", number(tag.outstanding));
+        }
+        ImGui::EndTable();
+    }
+    if (!pool.recent_events.empty() && ImGui::BeginTable("pool-events", 6,
+        table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 200))) {
+        constexpr std::array names{"Time (s)", "Operation", "Bytes", "Tag", "Allocating RVA", "Lifetime (s)"};
+        for (const auto* name : names) ImGui::TableSetupColumn(name);
+        ImGui::TableHeadersRow();
+        for (const auto& event : pool.recent_events | std::views::reverse) {
+            ImGui::TableNextColumn(); ImGui::Text("%.6f", event.seconds);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(event.allocation ? "Allocation" : "Matched free");
+            ImGui::TableNextColumn(); ImGui::Text("%llu", number(event.bytes));
+            ImGui::TableNextColumn(); ImGui::Text("%08X", event.tag);
+            ImGui::TableNextColumn(); ImGui::Text("0x%llX", number(event.caller_rva));
+            ImGui::TableNextColumn();
+            if (event.lifetime) ImGui::Text("%.6f", *event.lifetime);
+            else ImGui::TextDisabled("—");
         }
         ImGui::EndTable();
     }
@@ -191,9 +305,12 @@ void io(const DriverUsage& driver, const DriverReport& report) {
 
 class Inspector {
 public:
-    void use(const DriverUsage& driver, const std::wstring& path, std::int64_t origin) {
+    void use(const DriverUsage& driver, const std::wstring& path, std::int64_t origin,
+             const DriverUsage* service) {
         const auto stamp = driver.image ? driver.image->stamp : 0;
-        if (path == path_ && stamp == stamp_ && driver.path == driver_ && origin == origin_) return;
+        const std::string_view service_name = service ? service->service_name : std::string_view{};
+        if (path == path_ && stamp == stamp_ && driver.path == driver_ && origin == origin_ && service_name == service_) return;
+        service_ = service_name;
         driver_ = driver.path;
         origin_ = origin;
         path_ = path;
@@ -203,28 +320,36 @@ public:
         symbols_.clear();
         identity_checked_ = false;
         paused_ = false;
+        timeline_total_ = std::numeric_limits<std::uint64_t>::max();
+        timeline_.clear();
+        range_seconds_ = 0;
+        minimum_duration_ = 0;
+        export_status_.clear();
         bookmarked_.clear();
     }
 
-    void identity(const DriverUsage& driver) {
+    void identity(const DriverUsage& driver, const DriverUsage* service) {
         if (image_task_.valid() && image_task_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try {
                 auto [generation, image] = image_task_.get();
                 if (generation == generation_) { identity_ = std::move(image); identity_checked_ = true; }
             } catch (...) { identity_checked_ = true; }
         }
-        if (!image_task_.valid() && !path_.empty() && !identity_checked_) {
-            image_task_ = std::async(std::launch::async, [path = path_, trace = driver.image, generation = generation_] {
-                return std::pair{generation, inspect_driver_image(path, trace)};
+        if (!image_task_.valid() && (!path_.empty() || !service_.empty()) && !identity_checked_) {
+            image_task_ = std::async(std::launch::async, [path = path_, trace = driver.image, generation = generation_,
+                    name = service_] {
+                return std::pair{generation, inspect_driver_image(path, trace, name)};
             });
         }
         field("Image path", driver.path);
-        field("SCM service", driver.service_name);
-        field("Service name in SCM", driver.service_display);
-        if (driver.service_type) ImGui::Text("Service type  0x%X", unsigned(*driver.service_type));
-        if (driver.start_type) {
+        field("SCM service", service ? service->service_name : std::string{});
+        field("Service name in SCM", service ? service->service_display : std::string{});
+        field("SCM dependencies", service ? service->service_dependencies : std::string{});
+        field("Minifilter altitude", identity_.minifilter_altitude);
+        if (service && service->service_type) ImGui::Text("Service type  0x%X", unsigned(*service->service_type));
+        if (service && service->start_type) {
             constexpr std::array names{"Boot", "System", "Automatic", "Demand", "Disabled"};
-            const auto code = *driver.start_type;
+            const auto code = *service->start_type;
             ImGui::Text("Startup type  %s", code < names.size() ? names[code] : "Unknown");
         }
         if (driver.image) {
@@ -315,16 +440,57 @@ public:
     }
 
     void timeline(const Snapshot& snapshot, const DriverUsage& driver) {
+        if (!paused_ && (timeline_total_ != snapshot.total || timeline_finished_ != snapshot.finished)) {
+            timeline_ = timeline_rows(snapshot, driver);
+            timeline_total_ = snapshot.total;
+            timeline_finished_ = snapshot.finished;
+        }
         if (ImGui::Button(paused_ ? "Resume" : "Pause")) {
             paused_ = !paused_;
-            if (paused_) frozen_ = timeline_rows(snapshot, driver);
         }
         ImGui::SameLine();
         ImGui::Checkbox("Bookmarks only", &only_marked_);
         ImGui::SameLine();
-        timeline_filter_.Draw("Filter activity, PID, TID or CPU");
-        const auto rows = paused_ ? frozen_ : timeline_rows(snapshot, driver);
+        timeline_filter_.Draw("Filter kind, ID, RVA or provenance");
+        const auto& rows = timeline_;
         if (rows.empty()) { ImGui::TextDisabled("No attributable retained events."); return; }
+        ImGui::SetNextItemWidth(125);
+        ImGui::DragFloat("Latest seconds", &range_seconds_, .25f, 0.f, 1e6f, "%.2f",
+                         ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use zero for the entire retained interval.");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(125);
+        ImGui::DragFloat("Min duration (us)", &minimum_duration_, 1.f, 0.f, 1e9f, "%.1f",
+                         ImGuiSliderFlags_AlwaysClamp);
+        const auto included = [&](const TimelineRow& row) {
+            return (!only_marked_ || bookmarked_.contains(row.id)) &&
+                (!range_seconds_ || row.event.seconds >= rows.front().event.seconds - range_seconds_) &&
+                (!minimum_duration_ || (row.event.has_duration && row.event.duration_seconds * 1e6 >= minimum_duration_)) &&
+                timeline_filter_.PassFilter(row.search.c_str());
+        };
+        if (ImGui::Button("Export filtered timeline CSV…")) {
+            if (const auto path = choose_file(GetActiveWindow(), FileDialog::export_csv)) {
+                std::ofstream file(std::filesystem::path(*path), std::ios::binary);
+                file << std::setprecision(17) << "seconds,event,cpu,pid,tid,duration_seconds,image_rva,provenance\n";
+                for (const auto& row : rows) if (included(row)) {
+                    const auto& event = row.event;
+                    file << event.seconds << ',' << kind_name(event.kind) << ',';
+                    if (event.cpu != unknown_id) file << event.cpu;
+                    file << ',';
+                    if (event.pid != unknown_id) file << event.pid;
+                    file << ',';
+                    if (event.tid != unknown_id) file << event.tid;
+                    file << ',';
+                    if (event.has_duration) file << event.duration_seconds;
+                    file << ',';
+                    if (row.rva) file << *row.rva;
+                    file << ',' << row.provenance << '\n';
+                }
+                file.close();
+                export_status_ = file ? "Timeline exported." : "Windows did not complete the timeline export.";
+            }
+        }
+        if (!export_status_.empty()) { ImGui::SameLine(); ImGui::TextDisabled("%s", export_status_.c_str()); }
         ImGui::TextDisabled("%zu retained matches · covering %.3f to %.3f s", rows.size(),
             rows.back().event.seconds, rows.front().event.seconds);
         if (!ImGui::BeginTable("driver-timeline", 6, table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 320))) return;
@@ -334,13 +500,9 @@ public:
         ImGui::TableHeadersRow();
         for (const auto& row : rows) {
             const auto& event = row.event;
+            if (!included(row)) continue;
             bool bookmarked = bookmarked_.contains(row.id);
-            if (only_marked_ && !bookmarked) continue;
-            char label[144]{};
-            std::snprintf(label, std::size(label), "%s CPU %u PID %u TID %u",
-                kind_name(event.kind), event.cpu, event.pid, event.tid);
-            if (!timeline_filter_.PassFilter(label)) continue;
-            ImGui::PushID(static_cast<int>(row.id));
+            ImGui::PushID(&row);
             ImGui::TableNextColumn();
             if (ImGui::Checkbox("##bookmark", &bookmarked)) {
                 if (bookmarked && bookmarked_.size() < 512) bookmarked_.insert(row.id);
@@ -348,7 +510,7 @@ public:
             }
             ImGui::TableNextColumn(); ImGui::Text("%.6f", event.seconds);
             ImGui::TableNextColumn(); ImGui::TextUnformatted(kind_name(event.kind));
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", record_quality(event));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", row.search.c_str());
             ImGui::TableNextColumn();
             if (event.cpu != unknown_id) ImGui::Text("%u", event.cpu); else ImGui::TextDisabled("—");
             ImGui::TableNextColumn();
@@ -374,7 +536,13 @@ private:
         ImGui::TreePop();
     }
 
-    struct TimelineRow { std::uint64_t id; Event event; };
+    struct TimelineRow {
+        std::uint64_t id;
+        Event event;
+        std::optional<std::uint64_t> rva;
+        const char* provenance;
+        std::string search;
+    };
     static std::vector<TimelineRow> timeline_rows(const Snapshot& snapshot, const DriverUsage& driver) {
         std::vector<TimelineRow> result;
         for (auto it = snapshot.rows.rbegin(); it != snapshot.rows.rend() && result.size() < 384; ++it) {
@@ -384,13 +552,47 @@ private:
                  event.pid == 0 && event.name == driver.path)) {
                 auto copy = event;
                 copy.frames.clear();
-                result.push_back({it->id, std::move(copy)});
+                const auto offset = it->observation.module_size > it->observation.module_rva
+                    ? std::optional(it->observation.module_rva) : std::nullopt;
+                const auto quality = event.source_flags & reconciled_image_flag ? "Inventory observation" : record_quality(event);
+                result.push_back({it->id, std::move(copy), offset, quality, {}});
+            }
+        }
+        std::uint64_t pool_id = 1ull << 63;
+        for (const auto& pool : driver.pool.recent_events) {
+            Event event;
+            event.kind = pool.allocation ? Kind::pool_allocate : Kind::pool_free;
+            event.raw = pool.raw;
+            event.seconds = pool.seconds;
+            event.cpu = pool.cpu;
+            event.tid = pool.tid;
+            // Use an ID derived from the recorded event so bookmarks survive later snapshots.
+            const auto stable = pool_id | ((static_cast<std::uint64_t>(pool.raw) << 1 |
+                static_cast<std::uint64_t>(pool.allocation)) & (pool_id - 1));
+            result.push_back({stable, std::move(event), pool.caller_rva,
+                pool.allocation ? "Stack-inferred" : "Correlated free", {}});
+        }
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.event.seconds, left.id) > std::tie(right.event.seconds, right.id);
+        });
+        for (auto& row : result) {
+            const auto& event = row.event;
+            char info[192]{};
+            std::snprintf(info, std::size(info), "%s · %s", kind_name(event.kind), row.provenance);
+            row.search = info;
+            if (event.cpu != unknown_id) row.search += " CPU " + std::to_string(event.cpu);
+            if (event.pid != unknown_id) row.search += " PID " + std::to_string(event.pid);
+            if (event.tid != unknown_id) row.search += " TID " + std::to_string(event.tid);
+            if (row.rva) {
+                std::snprintf(info, std::size(info), " RVA 0x%llX", number(*row.rva));
+                row.search += info;
             }
         }
         return result;
     }
     std::wstring path_;
     std::string driver_;
+    std::string service_;
     std::int64_t origin_{};
     std::uint32_t stamp_{};
     std::uint64_t generation_{};
@@ -401,7 +603,11 @@ private:
     std::future<std::pair<std::uint64_t, decltype(symbols_)>> symbol_task_;
     ImGuiTextFilter search_, timeline_filter_;
     std::set<std::uint64_t> bookmarked_;
-    std::vector<TimelineRow> frozen_;
+    std::vector<TimelineRow> timeline_;
+    std::uint64_t timeline_total_{};
+    bool timeline_finished_{};
+    float range_seconds_{}, minimum_duration_{};
+    std::string export_status_;
 };
 
 struct FlameNode {
@@ -469,6 +675,9 @@ void anomalies(const DriverUsage& driver, const DriverReport& report) {
         finding = true;
         ImGui::Text("%s threshold exceeded · observed maximum %.2f us · threshold %.0f us",
             label, timing.maximum * 1e6, limit);
+        if (timing.maximum_seconds) ImGui::Text("Trace time %.6f s", *timing.maximum_seconds);
+        if (timing.maximum_rva) ImGui::Text("Routine RVA 0x%llX", number(*timing.maximum_rva));
+        if (timing.maximum_cpu != unknown_id) ImGui::Text("ETW CPU %u", timing.maximum_cpu);
         ImGui::TextDisabled("ETW routine attribution. Interrupt elapsed time can include preemption.");
     };
     check(driver.dpc, dpc_us, "DPC");
@@ -477,6 +686,26 @@ void anomalies(const DriverUsage& driver, const DriverReport& report) {
         finding = true;
         ImGui::TextWrapped("Potential retention growth. Three consecutive ten-second windows had net allocation growth, "
             "with an attributed allocation outstanding for at least 30 seconds. Caching or workload growth may explain it.");
+    }
+    if (!report.partial && driver.history.size() >= 16) {
+        std::vector<double> baseline;
+        const auto& latest = driver.history.back();
+        for (auto it = driver.history.begin(); it != std::prev(driver.history.end()); ++it)
+            if (it->capacity_percent) baseline.push_back(*it->capacity_percent);
+        if (latest.capacity_percent && baseline.size() >= 15) {
+            const auto stats = distribution(baseline);
+            if (stats) {
+                for (auto& sample : baseline) sample = std::abs(sample - stats->p50);
+                const auto deviation = distribution(std::move(baseline));
+                const auto threshold = stats->p50 + (std::max)(1., 6 * deviation->p50);
+                if (*latest.capacity_percent >= threshold) {
+                    finding = true;
+                    ImGui::Text("CPU spike at %.0f s · estimated %.2f%% · rolling median %.2f%% · threshold %.2f%%",
+                        latest.second, *latest.capacity_percent, stats->p50, threshold);
+                    ImGui::TextDisabled("Sampled estimate. Check workload changes and the Functions tab for observed sites.");
+                }
+            }
+        }
     }
     if (!finding) ImGui::TextDisabled("No threshold findings in the available measurements.");
     if (report.partial) ImGui::TextDisabled("Trace or correlation loss limits anomaly coverage.");
@@ -512,44 +741,100 @@ void hardware(const DriverUsage& driver) {
         ImGui::TextWrapped("%u  %s  [%u–%u]", source.id, source.name.c_str(),
             source.minimum_interval, source.maximum_interval);
 }
+
+void interrupt_details(const DriverUsage& driver, const DriverReport& report) {
+    latency("DPC", driver.dpc);
+    latency("ISR", driver.isr);
+    const auto duration = report.observed_end - report.observed_start;
+    if (duration > 0) {
+        if (driver.dpc.count) ImGui::Text("Observed DPC rate  %.2f/s", driver.dpc.count / duration);
+        if (driver.isr.count) ImGui::Text("Observed ISR rate  %.2f/s", driver.isr.count / duration);
+    }
+    ImGui::TextDisabled("ETW interval elapsed time. Queue delay unavailable.");
+    history(driver, true);
+    if (!driver.interrupt_routines.empty() && ImGui::BeginTable("interrupt-routines", 5,
+            table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 180))) {
+        for (const auto* name : {"Kind", "Routine RVA", "PE stamp", "Occurrences", "Elapsed (ms)"})
+            ImGui::TableSetupColumn(name);
+        ImGui::TableHeadersRow();
+        for (const auto& routine : driver.interrupt_routines) {
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(routine.dpc ? "DPC" : "ISR");
+            ImGui::TableNextColumn(); ImGui::Text("0x%llX", number(routine.rva));
+            ImGui::TableNextColumn(); ImGui::Text("%08X", routine.stamp);
+            ImGui::TableNextColumn(); ImGui::Text("%llu", number(routine.events));
+            ImGui::TableNextColumn();
+            if (routine.timed) ImGui::Text("%.3f", routine.seconds * 1000.);
+            else ImGui::TextDisabled("Unavailable");
+        }
+        ImGui::EndTable();
+    }
+    if (!driver.interrupt_processors.empty() && ImGui::BeginTable("interrupt-processors", 3, table_style)) {
+        for (const auto* name : {"ETW CPU", "DPC elapsed (ms)", "ISR elapsed (ms)"}) ImGui::TableSetupColumn(name);
+        ImGui::TableHeadersRow();
+        for (const auto& [cpu, time] : driver.interrupt_processors) {
+            ImGui::TableNextColumn(); ImGui::Text("%u", cpu);
+            for (const auto elapsed : time) {
+                ImGui::TableNextColumn();
+                if (elapsed) ImGui::Text("%.3f", elapsed * 1000.);
+                else ImGui::TextDisabled("—");
+            }
+        }
+        ImGui::EndTable();
+    }
 }
 
-void draw_driver_profile(const Snapshot& snapshot, const DriverUsage& driver, const std::wstring& image) {
+void storage_context(const Snapshot& snapshot) {
+    ImGui::TextWrapped("Per-driver storage throughput, queue depth, minifilter callback cost and I/O status are unavailable.");
+    if (snapshot.disks.empty() || !snapshot.counts[static_cast<std::size_t>(Track::storage)]) {
+        ImGui::TextDisabled("No system disk transfers were observed in this capture.");
+        return;
+    }
+    std::vector<double> times, read, write;
+    for (const auto& point : snapshot.disks) {
+        times.push_back(point.midpoint);
+        read.push_back(point.read_bytes_per_second / 1048576.);
+        write.push_back(point.write_bytes_per_second / 1048576.);
+    }
+    if (ImPlot::BeginPlot("Observed system disk throughput", ImVec2(-1, 220))) {
+        ImPlot::SetupAxes("Trace time (s)", "MiB/s");
+        ImPlot::PlotLine("Reads", times.data(), read.data(), static_cast<int>(times.size()));
+        ImPlot::PlotLine("Writes", times.data(), write.data(), static_cast<int>(times.size()));
+        ImPlot::EndPlot();
+    }
+}
+
+void network_context(const Snapshot& snapshot) {
+    ImGui::TextWrapped("These TCP/UDP byte records describe the system. Filter and interface ownership are unavailable here.");
+    if (snapshot.network.empty()) { ImGui::TextDisabled("No retained network transfers."); return; }
+    std::uint64_t received{}, sent{};
+    const auto start = (std::max)(snapshot.network_retained_from, snapshot.last - 60.);
+    bool observed{};
+    for (const auto& event : snapshot.network) if (event.seconds >= start) {
+        observed = true;
+        if (event.incoming) received += event.bytes;
+        else sent += event.bytes;
+    }
+    if (observed) ImGui::Text("Retained interval  %.2f to %.2f s · %llu B receive · %llu B send",
+        start, snapshot.last, number(received), number(sent));
+}
+}
+
+void draw_driver_profile(const Snapshot& snapshot, const DriverUsage& driver, const std::wstring& image,
+                         const DriverUsage* service) {
     static Inspector view;
-    view.use(driver, image, snapshot.trace.origin);
+    view.use(driver, image, snapshot.trace.origin, service);
     const auto& report = snapshot.driver_profile;
-    if (!ImGui::BeginTabBar("driver-profile")) return;
+    if (!ImGui::BeginTabBar("driver-profile", ImGuiTabBarFlags_FittingPolicyScroll)) return;
     if (ImGui::BeginTabItem("Overview")) {
-        if (driver.lifecycle_uncertain) ImGui::TextDisabled("Image lifecycle uncertain after missing records");
-        else if (driver.active || !driver.service_name.empty()) ImGui::Text("Loaded");
-        else if (driver.image && driver.image->unload_seconds) ImGui::Text("Unloaded");
-        else ImGui::TextDisabled("Load status unavailable");
-        if (driver.image && !driver.image->rundown) {
-            const auto end = driver.image->unload_seconds.value_or(report.observed_end);
-            ImGui::Text("Observed uptime  %.3f s", (std::max)(0., end - driver.image->first_seconds));
-        }
-        ImGui::Text("Observation interval  %.3f to %.3f s", report.observed_start, report.observed_end);
-        ImGui::TextDisabled("Session sample attribution  %llu kernel · %llu unassigned",
-            number(report.kernel_samples), number(report.unassigned_samples));
-        if (report.partial) ImGui::TextDisabled("Partial capture or correlation. Missing observations can change results.");
-        if (driver.current_capacity) ImGui::Text("Current capacity estimate  %.3f%%", *driver.current_capacity);
-        if (driver.session_samples) ImGui::Text("Exclusive samples  %llu", number(driver.session_samples));
+        overview(driver, report, service);
         ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("CPU")) { cpu(driver, report); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("Memory")) { memory(driver, report); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("I/O")) { io(driver, report); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("DPC and ISR")) {
-        latency("DPC", driver.dpc);
-        latency("ISR", driver.isr);
-        if (report.observed_end > report.observed_start && (driver.dpc.count || driver.isr.count))
-            ImGui::Text("Observed rates  %.2f DPC/s · %.2f ISR/s",
-                driver.dpc.count / (report.observed_end - report.observed_start),
-                driver.isr.count / (report.observed_end - report.observed_start));
-        ImGui::TextDisabled("ETW interval elapsed time. Queue delay unavailable.");
-        history(driver, true);
-        ImGui::EndTabItem();
-    }
+    if (ImGui::BeginTabItem("Network")) { network_context(snapshot); ImGui::EndTabItem(); }
+    if (ImGui::BeginTabItem("Storage")) { storage_context(snapshot); ImGui::EndTabItem(); }
+    if (ImGui::BeginTabItem("DPC and ISR")) { interrupt_details(driver, report); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("Threads")) {
         if (driver.thread_ids.empty()) ImGui::TextDisabled("Sampled thread identities unavailable.");
         else ImGui::Text("%zu thread IDs observed at exclusive instruction sites", driver.thread_ids.size());
@@ -566,14 +851,12 @@ void draw_driver_profile(const Snapshot& snapshot, const DriverUsage& driver, co
     if (ImGui::BeginTabItem("Functions")) { view.functions(driver); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("Call stacks")) { stacks(driver); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("Timeline")) { view.timeline(snapshot, driver); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Driver information")) { view.identity(driver); ImGui::EndTabItem(); }
+    if (ImGui::BeginTabItem("Driver information")) { view.identity(driver, service); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("Anomalies")) { anomalies(driver, report); ImGui::EndTabItem(); }
     if (ImGui::BeginTabItem("Hardware")) { hardware(driver); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Coverage")) {
-        ImGui::TextWrapped("Network — TCP/UDP and WFP observations are available in Network Activity. Per-driver packet ownership is unavailable.");
-        ImGui::TextWrapped("Storage — disk and file records are available in the system trace. Per-driver byte attribution is unavailable.");
-        field("SCM dependencies", driver.service_dependencies);
-        ImGui::TextWrapped("Device objects, stacks, minifilter altitude and universal lock telemetry are unavailable.");
+    if (ImGui::BeginTabItem("Devices and dependencies")) {
+        field("SCM dependencies", service ? service->service_dependencies : std::string{});
+        ImGui::TextWrapped("Device object and device stack associations are unavailable.");
         ImGui::EndTabItem();
     }
     ImGui::EndTabBar();

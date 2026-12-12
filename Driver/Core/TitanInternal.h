@@ -40,6 +40,7 @@ typedef struct TITAN_CONTEXT {
     NTSTATUS ThreadStatus;
     NTSTATUS ImageStatus;
     NTSTATUS RegistryStatus;
+    NTSTATUS ModuleStatus;
     volatile LONG64 Attempts;
     volatile LONG64 Enqueued;
     volatile LONG64 DroppedFull;

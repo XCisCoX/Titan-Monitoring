@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)] [string] $UnsignedPackage,
     [Parameter(Mandatory)] [string] $OutputDirectory,
+    [string] $WorkloadDriver,
     [string] $SignTool = 'signtool.exe',
     [string] $Inf2Cat = 'Inf2Cat.exe'
 )
@@ -40,9 +41,23 @@ if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)." }
 & $sign sign /v /fd SHA256 /s My /sha1 $certificate.Thumbprint (Join-Path $payload.FullName 'TitanMonitor.cat')
 if ($LASTEXITCODE -ne 0) { throw "Signing the catalog failed ($LASTEXITCODE)." }
 
+$signedWorkload = $null
+if ($WorkloadDriver) {
+    $workload = Get-Item -LiteralPath $WorkloadDriver
+    if ($workload.PSIsContainer -or $workload.Name -ine 'TitanWorkload.sys') {
+        throw 'Select the WDK-built TitanWorkload.sys fixture.'
+    }
+    $fixture = New-Item -ItemType Directory -Path (Join-Path $out 'Workload')
+    $signedWorkload = Join-Path $fixture.FullName 'TitanWorkload.sys'
+    Copy-Item -LiteralPath $workload.FullName -Destination $signedWorkload
+    & $sign sign /v /fd SHA256 /s My /sha1 $certificate.Thumbprint $signedWorkload
+    if ($LASTEXITCODE -ne 0) { throw "Signing the workload fixture failed ($LASTEXITCODE)." }
+}
+
 [pscustomobject]@{
     DriverPackage = $payload.FullName
     PublicCertificate = $public
+    WorkloadDriver = $signedWorkload
     Thumbprint = $certificate.Thumbprint
     Expires = $certificate.NotAfter
 }

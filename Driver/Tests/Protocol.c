@@ -21,6 +21,9 @@ _Static_assert(TITAN_IOCTL_TIMING ==
                CTL_CODE(TITAN_DRIVER_DEVICE_TYPE, 0x803, METHOD_BUFFERED,
                         FILE_READ_DATA | FILE_WRITE_DATA), "Timing CTL_CODE");
 _Static_assert(sizeof(TITAN_DRIVER_TIMING) == 40, "Timing ABI");
+_Static_assert(TITAN_IOCTL_MODULES ==
+               CTL_CODE(TITAN_DRIVER_DEVICE_TYPE, 0x804, METHOD_BUFFERED,
+                        FILE_READ_DATA | FILE_WRITE_DATA), "Module snapshot CTL_CODE");
 
 typedef struct BATCH_BUFFER {
     TITAN_DRIVER_BATCH header;

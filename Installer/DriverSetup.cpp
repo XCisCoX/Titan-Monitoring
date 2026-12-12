@@ -3,10 +3,12 @@
 #include <wincrypt.h>
 
 #include <array>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 namespace {
 constexpr wchar_t driver_name[] = L"TitanMonitor";
@@ -43,13 +45,13 @@ bool regular_file(const std::filesystem::path& path) {
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
-DWORD verify(const std::filesystem::path& dir, bool allow_test_root = false) {
+DWORD check_driver_files(const std::filesystem::path& dir) {
     if (!regular_file(dir / L"TitanMonitor.inf") || !regular_file(dir / L"TitanMonitor.sys") ||
-        !regular_file(dir / L"TitanMonitor.cat")) return report("Locate the three TitanMonitor package files", ERROR_FILE_NOT_FOUND);
+        !regular_file(dir / L"TitanMonitor.cat")) return ERROR_FILE_NOT_FOUND;
 
     const auto inf_path = dir / L"TitanMonitor.inf";
     HINF inf = SetupOpenInfFileW(inf_path.c_str(), nullptr, INF_STYLE_WIN4, nullptr);
-    if (inf == INVALID_HANDLE_VALUE) return report("Read driver INF", GetLastError());
+    if (inf == INVALID_HANDLE_VALUE) return GetLastError();
     const auto matches = [&](const wchar_t* section, const wchar_t* key, DWORD field, const wchar_t* expected) {
         INFCONTEXT context{};
         wchar_t value[MAX_PATH]{};
@@ -62,12 +64,19 @@ DWORD verify(const std::filesystem::path& dir, bool allow_test_root = false) {
         matches(L"DefaultInstall.NTamd64.Services", L"AddService", 1, driver_name) &&
         SetupGetLineCountW(inf, L"DefaultInstall.NTamd64.Services") == 1 &&
         (matches(L"TitanService", L"ServiceBinary", 1, L".\\TitanMonitor.sys") ||
-         matches(L"TitanService", L"ServiceBinary", 1, L"%13%\\TitanMonitor.sys")) &&
+         matches(L"TitanService", L"ServiceBinary", 1, L"%13%\\TitanMonitor.sys") ||
+         matches(L"TitanService", L"ServiceBinary", 1, (dir / L"TitanMonitor.sys").c_str())) &&
         matches(L"TitanService", L"ServiceType", 1, L"1") &&
         matches(L"TitanService", L"StartType", 1, L"3");
     SetupCloseInfFile(inf);
-    if (!titan_package) return report("Check TITAN primitive driver identity", ERROR_INVALID_DATA);
+    return titan_package ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
 
+DWORD verify(const std::filesystem::path& dir, bool allow_test_root = false) {
+    if (const auto error = check_driver_files(dir); error)
+        return report("Check the TITAN primitive driver package files", error);
+
+    const auto inf_path = dir / L"TitanMonitor.inf";
     SP_INF_SIGNER_INFO_W signer{};
     signer.cbSize = sizeof(signer);
     if (!SetupVerifyInfFileW(inf_path.c_str(), nullptr, &signer)) {
@@ -224,21 +233,121 @@ DWORD stop_service(SC_HANDLE manager, const wchar_t* name, bool remove) {
     return ERROR_SUCCESS;
 }
 
-DWORD remove_driver(SC_HANDLE manager, const std::filesystem::path& source_inf, bool& reboot) {
-    using Locate = BOOL (WINAPI*)(PCWSTR, void*, PCWSTR, PWSTR, DWORD, PDWORD);
-    const auto setup = GetModuleHandleW(L"setupapi.dll");
-    const auto locate = setup ? reinterpret_cast<Locate>(GetProcAddress(setup, "SetupGetInfDriverStoreLocationW")) : nullptr;
-    if (!locate) return ERROR_PROC_NOT_FOUND;
-    wchar_t stored_inf[32768]{};
-    if (!locate(source_inf.c_str(), nullptr, nullptr, stored_inf,
-                static_cast<DWORD>(std::size(stored_inf)), nullptr)) {
-        const auto lookup_error = GetLastError();
-        if ((lookup_error == ERROR_FILE_NOT_FOUND || lookup_error == ERROR_NOT_FOUND) &&
-            absent(manager, driver_name) == ERROR_SUCCESS) return ERROR_SUCCESS;
-        return lookup_error;
+bool equal_path(std::wstring_view first, std::wstring_view second) {
+    return first.size() == second.size() && !first.empty() &&
+        CompareStringOrdinal(first.data(), static_cast<int>(first.size()), second.data(),
+                             static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
+}
+
+constexpr std::wstring_view repository_prefix = L"titanmonitor.inf_amd64_";
+
+bool titan_repository_name(std::wstring_view folder) {
+    return folder.size() > repository_prefix.size() &&
+        equal_path(folder.substr(0, repository_prefix.size()), repository_prefix) &&
+        std::ranges::all_of(folder.substr(repository_prefix.size()), [](wchar_t ch) {
+            return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F');
+        });
+}
+
+bool same_file(const std::filesystem::path& first, const std::filesystem::path& second) {
+    if (!regular_file(first) || !regular_file(second)) return false;
+    std::error_code error;
+    const auto first_size = std::filesystem::file_size(first, error);
+    if (error || first_size > 32ull * 1024 * 1024 || std::filesystem::file_size(second, error) != first_size ||
+        error) return false;
+    std::ifstream left(first, std::ios::binary), right(second, std::ios::binary);
+    if (!left || !right) return false;
+    std::array<char, 8192> a{}, b{};
+    auto remaining = first_size;
+    while (remaining) {
+        const auto bytes = static_cast<std::streamsize>((std::min)(remaining, std::uintmax_t{a.size()}));
+        if (!left.read(a.data(), bytes) || !right.read(b.data(), bytes) ||
+            !std::equal(a.begin(), a.begin() + bytes, b.begin())) return false;
+        remaining -= bytes;
     }
+    return left.peek() == std::char_traits<char>::eof() && right.peek() == std::char_traits<char>::eof();
+}
+
+DWORD check_store_package(const std::filesystem::path& folder) {
+    const auto attributes = GetFileAttributesW(folder.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError();
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return ERROR_INVALID_DATA;
+    if (const auto error = check_driver_files(folder); error) return error;
+    wchar_t published[MAX_PATH]{};
+    using PublishedName = BOOL (WINAPI*)(PCWSTR, PWSTR, DWORD, PDWORD);
+    const auto setup = GetModuleHandleW(L"setupapi.dll");
+    const auto publish = setup ? reinterpret_cast<PublishedName>(GetProcAddress(setup, "SetupGetInfPublishedNameW")) : nullptr;
+    if (!publish) return ERROR_PROC_NOT_FOUND;
+    const auto inf = folder / L"TitanMonitor.inf";
+    if (!publish(inf.c_str(), published, static_cast<DWORD>(std::size(published)), nullptr)) return GetLastError();
+    const std::wstring_view name(published);
+    if (name.size() <= 7 || !equal_path(name.substr(0, 3), L"oem") || !equal_path(name.substr(name.size() - 4), L".inf") ||
+        !std::ranges::all_of(name.substr(3, name.size() - 7), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; }))
+        return ERROR_INVALID_DATA;
+    return ERROR_SUCCESS;
+}
+
+DWORD find_driver_package(SC_HANDLE manager, const std::filesystem::path& source,
+                          std::filesystem::path& stored_inf) {
+    wchar_t system[MAX_PATH]{}, windows[MAX_PATH]{};
+    const auto sys_chars = GetSystemDirectoryW(system, MAX_PATH);
+    const auto win_chars = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+    if (!sys_chars || !win_chars || sys_chars >= MAX_PATH || win_chars >= MAX_PATH) return ERROR_PATH_NOT_FOUND;
+    const auto repository = std::filesystem::path(system) / L"DriverStore" / L"FileRepository";
+    Service driver{OpenServiceW(manager, driver_name, SERVICE_QUERY_CONFIG)};
+    if (driver.handle) {
+        DWORD needed{};
+        if (QueryServiceConfigW(driver.handle, nullptr, 0, &needed) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed < sizeof(QUERY_SERVICE_CONFIGW) || needed > 65536)
+            return ERROR_INVALID_DATA;
+        std::vector<BYTE> bytes(needed);
+        auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(bytes.data());
+        if (!QueryServiceConfigW(driver.handle, config, needed, &needed)) return GetLastError();
+        if (config->dwServiceType != SERVICE_KERNEL_DRIVER || !config->lpBinaryPathName) return ERROR_INVALID_DATA;
+        std::wstring path(config->lpBinaryPathName);
+        constexpr std::wstring_view system_root = LR"(\SystemRoot\)";
+        constexpr std::wstring_view native_prefix = LR"(\??\)";
+        if (equal_path(std::wstring_view(path).substr(0, system_root.size()), system_root))
+            path.replace(0, system_root.size() - 1, windows);
+        else if (equal_path(std::wstring_view(path).substr(0, native_prefix.size()), native_prefix))
+            path.erase(0, native_prefix.size());
+        const std::filesystem::path binary(path);
+        const auto folder = binary.parent_path();
+        if (!equal_path(folder.parent_path().native(), repository.native()) ||
+            !titan_repository_name(folder.filename().native()) ||
+            !equal_path(binary.filename().native(), L"TitanMonitor.sys"))
+            return ERROR_INVALID_DATA;
+        if (const auto error = check_store_package(folder); error) return error;
+        stored_inf = folder / L"TitanMonitor.inf";
+        return ERROR_SUCCESS;
+    }
+    const auto open_error = GetLastError();
+    if (open_error != ERROR_SERVICE_DOES_NOT_EXIST) return open_error;
+
+    // A previous attempt can leave a staged package after the service is gone.
+    // In that case require a unique byte-for-byte match to the bundled package.
+    std::error_code scan_error;
+    std::filesystem::directory_iterator entry(repository, scan_error), end;
+    for (; !scan_error && entry != end; entry.increment(scan_error)) {
+        const auto folder = entry->path();
+        if (!titan_repository_name(folder.filename().native()) ||
+            !same_file(source / L"TitanMonitor.inf", folder / L"TitanMonitor.inf") ||
+            !same_file(source / L"TitanMonitor.cat", folder / L"TitanMonitor.cat") ||
+            !same_file(source / L"TitanMonitor.sys", folder / L"TitanMonitor.sys")) continue;
+        if (!stored_inf.empty()) return ERROR_DUP_NAME;
+        if (const auto error = check_store_package(folder); error) return error;
+        stored_inf = folder / L"TitanMonitor.inf";
+    }
+    return scan_error ? static_cast<DWORD>(scan_error.value()) : ERROR_SUCCESS;
+}
+
+DWORD remove_driver(SC_HANDLE manager, const std::filesystem::path& source, bool& reboot) {
+    std::filesystem::path stored_inf;
+    if (const auto error = find_driver_package(manager, source, stored_inf); error || stored_inf.empty()) return error;
     if (const auto error = stop_service(manager, driver_name, false); error) return error;
-    return driver_package("DiUninstallDriverW", stored_inf, reboot);
+    if (const auto error = driver_package("DiUninstallDriverW", stored_inf.c_str(), reboot); error) return error;
+    return reboot ? ERROR_SUCCESS : stop_service(manager, driver_name, true);
 }
 
 DWORD install(const std::filesystem::path& root) {
@@ -267,7 +376,7 @@ DWORD install(const std::filesystem::path& root) {
                 return ERROR_INSTALL_SUSPEND;
             }
         }
-        if (const auto error = remove_driver(manager.handle, inf, reboot); error) {
+        if (const auto error = remove_driver(manager.handle, driver, reboot); error) {
             report("Rollback driver package", error);
             return ERROR_INSTALL_SUSPEND;
         }
@@ -302,7 +411,7 @@ DWORD uninstall(const std::filesystem::path& root) {
     if (const auto error = stop_service(manager.handle, collector_name, false); error)
         return report("Stop TitanService", error);
     bool reboot{};
-    if (const auto error = remove_driver(manager.handle, root / L"Driver" / L"TitanMonitor.inf", reboot); error)
+    if (const auto error = remove_driver(manager.handle, root / L"Driver", reboot); error)
         return report("Remove the TITAN driver package", error);
     if (const auto error = stop_service(manager.handle, collector_name, true); error)
         return report("Remove TitanService registration", error);
@@ -332,6 +441,15 @@ int wmain(int argc, wchar_t** argv) {
             return install(path);
         }
         if (command == L"install") return install(path);
+        if (command == L"check-uninstall") {
+            Service manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+            if (!manager.handle) return report("Open Service Control Manager", GetLastError());
+            std::filesystem::path stored_inf;
+            if (const auto error = find_driver_package(manager.handle, path / L"Driver", stored_inf); error)
+                return report("Locate the installed TITAN driver package", error);
+            if (!stored_inf.empty()) std::wcout << stored_inf.native() << L'\n';
+            return ERROR_SUCCESS;
+        }
         if (command == L"uninstall") return uninstall(path);
         return ERROR_INVALID_PARAMETER;
     } catch (const std::exception& error) {

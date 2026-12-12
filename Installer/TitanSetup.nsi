@@ -34,6 +34,9 @@ Var Details
 !ifndef TITAN_EMBED_DRIVER
 Page custom DriverPage CheckDriverSource
 !endif
+!ifdef TITAN_WORKLOAD_DRIVER
+!insertmacro MUI_PAGE_COMPONENTS
+!endif
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -106,6 +109,10 @@ FunctionEnd
   Delete "$INSTDIR\Driver\TitanMonitor.cat"
   Delete "$INSTDIR\Driver\TitanMonitor.inf"
   Delete "$INSTDIR\Driver\TitanMonitor.sys"
+!ifdef TITAN_WORKLOAD_DRIVER
+  Delete "$INSTDIR\Validation\TitanWorkload.sys"
+  RMDir "$INSTDIR\Validation"
+!endif
 !ifdef TITAN_TEST_CERT
   Delete "$INSTDIR\Driver\TitanDriverTest.cer"
 !endif
@@ -114,7 +121,8 @@ FunctionEnd
   RMDir "$INSTDIR"
 !macroend
 
-Section "TITAN"
+Section "TITAN Kernel Observatory" TitanApplication
+  SectionIn RO
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i .r0'
   ${If} $0 != -1
     MessageBox MB_ICONSTOP "TITAN's install directory already exists. Uninstall the previous installation first." /SD IDOK
@@ -190,7 +198,7 @@ trust_enroll:
   ${OrIf} $Result == "3010"
   ${OrIf} $Result == "1604"
     WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayName" "TITAN Kernel Observatory"
-    WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayVersion" "0.1.0"
+    WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayVersion" "0.2.0"
     WriteRegStr HKLM "${PRODUCT_KEY}" "Publisher" "TITAN Kernel Observatory"
     WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayIcon" "$INSTDIR\bin\TitanDashboard.exe"
     WriteRegStr HKLM "${PRODUCT_KEY}" "InstallLocation" "$INSTDIR"
@@ -204,6 +212,7 @@ trust_enroll:
       Abort
     ${EndIf}
     CreateShortcut "$SMPROGRAMS\TITAN Kernel Observatory.lnk" "$INSTDIR\bin\TitanDashboard.exe" "--live"
+    CreateShortcut "$SMPROGRAMS\TITAN Driver Profiling.lnk" "$INSTDIR\bin\TitanDashboard.exe" "--live --drivers"
     ${If} $Result == "3010"
       SetRebootFlag true
       SetErrorLevel 3010
@@ -229,6 +238,24 @@ cleanup:
   Abort
 SectionEnd
 
+!ifdef TITAN_WORKLOAD_DRIVER
+Section "Test workload driver files" TitanWorkload
+  SetOutPath "$INSTDIR\Validation"
+  ClearErrors
+  File /oname=TitanWorkload.sys "${TITAN_WORKLOAD_DRIVER}"
+  ${If} ${Errors}
+    MessageBox MB_ICONEXCLAMATION "Setup could not copy the optional test workload driver." /SD IDOK
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${TitanApplication} "Dashboard, collectors, Windows driver, profiling and validation tools."
+  !insertmacro MUI_DESCRIPTION_TEXT ${TitanWorkload} "Copies the signed workload fixture to Validation. Test VM use."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+!endif
+
 Function un.onInit
   SetRegView 64
   StrCpy $INSTDIR "$PROGRAMFILES64\TITAN Kernel Observatory"
@@ -243,11 +270,12 @@ Section "Uninstall"
   DetailPrint "$Details"
   ${If} $Result != "0"
   ${AndIf} $Result != "3010"
-    MessageBox MB_ICONSTOP "TITAN could not be removed. Close any application holding the driver open and try again.$\r$\n$Details" /SD IDOK
+    MessageBox MB_ICONSTOP "TITAN could not finish removal.$\r$\n$Details" /SD IDOK
     SetErrorLevel 1603
     Abort
   ${EndIf}
   Delete "$SMPROGRAMS\TITAN Kernel Observatory.lnk"
+  Delete "$SMPROGRAMS\TITAN Driver Profiling.lnk"
   DeleteRegKey HKLM "${PRODUCT_KEY}"
   !insertmacro CleanupProduct
   ${If} $Result == "3010"

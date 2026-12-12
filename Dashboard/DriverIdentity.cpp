@@ -43,6 +43,69 @@ std::string sha256(std::span<const unsigned char> bytes) {
     return status < 0 ? std::string{} : hash_text(digest);
 }
 
+std::string filter_altitude(const std::string& service) {
+    if (service.empty() || service.size() > 1024 || service.find(',') != std::string::npos) return {};
+    const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, service.data(),
+        static_cast<int>(service.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring service_name(length, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, service.data(), static_cast<int>(service.size()),
+                        service_name.data(), length);
+    struct Library {
+        HMODULE module = LoadLibraryExW(L"fltlib.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ~Library() { if (module) FreeLibrary(module); }
+    } library;
+    if (!library.module) return {};
+    // fltUserStructures.h defines this ABI. Use dynamic binding on toolchains without FltLib.
+    enum class FilterClass : int { aggregate_basic = 1 };
+    using First = HRESULT (WINAPI*)(FilterClass, LPVOID, DWORD, LPDWORD, LPHANDLE);
+    using Next = HRESULT (WINAPI*)(HANDLE, FilterClass, LPVOID, DWORD, LPDWORD);
+    using Close = HRESULT (WINAPI*)(HANDLE);
+    const auto first = reinterpret_cast<First>(GetProcAddress(library.module, "FilterFindFirst"));
+    const auto next = reinterpret_cast<Next>(GetProcAddress(library.module, "FilterFindNext"));
+    const auto close = reinterpret_cast<Close>(GetProcAddress(library.module, "FilterFindClose"));
+    if (!first || !next || !close) return {};
+    struct Enumeration {
+        Close close;
+        HANDLE value{INVALID_HANDLE_VALUE};
+        ~Enumeration() { if (value != INVALID_HANDLE_VALUE) close(value); }
+    } cursor{close};
+    struct MiniFilter {
+        DWORD entry_offset, flags, frame_id, instances;
+        USHORT name_length, name_offset, altitude_length, altitude_offset;
+    };
+    static_assert(sizeof(MiniFilter) == 24);
+    std::vector<unsigned char> data(64 * 1024);
+    const auto bytes = static_cast<DWORD>(data.size());
+    DWORD available{};
+    auto status = first(FilterClass::aggregate_basic, data.data(), bytes, &available, &cursor.value);
+    std::string result;
+    for (unsigned index = 0; index < 2048 && SUCCEEDED(status); ++index) {
+        if (available < 8 || available > data.size()) return {};
+        MiniFilter item{};
+        std::memcpy(&item, data.data(), (std::min)(sizeof(item), static_cast<std::size_t>(available)));
+        const auto text_at = [&](USHORT offset, USHORT size) {
+            std::wstring text;
+            if (size % sizeof(wchar_t) || offset < sizeof(item) || offset > available || size > available - offset)
+                return text;
+            text.resize(size / sizeof(wchar_t));
+            std::memcpy(text.data(), data.data() + offset, size);
+            return text;
+        };
+        if (available >= sizeof(item) && (item.flags & 1u)) {
+            const auto name = text_at(item.name_offset, item.name_length);
+            if (!name.empty() && CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
+                    service_name.data(), length, TRUE) == CSTR_EQUAL) {
+                const auto altitude = utf8(text_at(item.altitude_offset, item.altitude_length));
+                if (!result.empty() && altitude != result) return {};
+                result = altitude;
+            }
+        }
+        status = next(cursor.value, FilterClass::aggregate_basic, data.data(), bytes, &available);
+    }
+    return status == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) ? result : std::string{};
+}
+
 std::string cert_name(PCCERT_CONTEXT certificate, DWORD flags) {
     if (!certificate) return {};
     const auto count = CertGetNameStringW(certificate, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, nullptr, nullptr, 0);
@@ -308,8 +371,10 @@ private:
 };
 }
 
-DriverIdentity inspect_driver_image(const std::wstring& path, const std::optional<KernelImage>& trace) {
+DriverIdentity inspect_driver_image(const std::wstring& path, const std::optional<KernelImage>& trace,
+                                    const std::string& matched_service) {
     DriverIdentity result;
+    result.minifilter_altitude = filter_altitude(matched_service);
     Handle file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
     if (file.value == INVALID_HANDLE_VALUE) return result;

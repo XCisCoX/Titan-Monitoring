@@ -1,5 +1,7 @@
 # TITAN Windows Setup
 
+Setup installs the dashboard, service, CLI and collector, profiling and replay tools, the workload client, SDK headers, validation executables when built, and the profiling documentation. Use **TITAN Driver Profiling** in the Start menu to open the Drivers tab directly. Documentation is installed under `Documentation`.
+
 ## Test-signed edition
 
 `TITAN-Setup-x64-TestSigned.exe` embeds the driver SYS, INF, catalog and public certificate. Enable test-signing in an isolated x64 Windows VM. From an elevated shell **in that VM**:
@@ -25,6 +27,8 @@ Windows stages the primitive driver and checks the package against driver-signin
 
 Use **Installed apps** or the installed `Uninstall.exe` to remove both components. Uninstall stops the collector before the driver and leaves existing recordings in the Windows logging directory. Uninstall a previous version before installing again.
 
+If an older uninstaller reports `Remove the TITAN driver package failed (0x490)`, use `TITAN-Uninstall-Repair-x64.exe`. It asks before updating the installed removal helper and opens the existing uninstaller. The updated helper identifies the installed driver through its registered Driver Store path and package metadata.
+
 ```powershell
 $setup = Start-Process .\TITAN-Setup-x64.exe -ArgumentList '/S /DRIVERPACKAGE="C:\Packages\Signed-TITAN"' -Wait -PassThru
 $setup.ExitCode
@@ -42,6 +46,19 @@ cmake --install build-dashboard --prefix build/package
 ```
 
 Omit `-DriverPackage` to build the edition that displays the signed-package picker. The builder preflights a driver supplied for embedding. The outer Setup executable and the driver catalog have separate signature requirements. Validate install, service start, restart and removal on an isolated Windows VM before deployment.
+
+To package the controlled workload driver for test VMs, build the separate WDK project under `Driver\Tests\Workload`. Pass `-WorkloadDriver` to the test signer and the signed result to the setup builder.
+
+```powershell
+$signed = .\Installer\Test-SignTitanDriver.ps1 -UnsignedPackage .\build\wfp-driver-unsigned `
+    -OutputDirectory .\build\profiling-test-sign `
+    -WorkloadDriver .\build\workload-driver\TitanWorkload.sys
+.\Installer\Build-TitanSetup.ps1 -StageDirectory .\build\package -DriverPackage $signed.DriverPackage `
+    -TestCertificate $signed.PublicCertificate -WorkloadDriver $signed.WorkloadDriver `
+    -OutputFile .\build\TITAN-Setup-x64-DriverProfiling-TestSigned.exe
+```
+
+In the test installer, the **Test workload driver files** component places `TitanWorkload.sys` in the `Validation` directory. This fixture has a separate service and is registered manually for controlled testing. See the [driver profiling guide](../Documentation/DriverProfiling.md).
 
 [Microsoft primitive-driver installation](https://learn.microsoft.com/en-us/windows-hardware/drivers/develop/creating-a-primitive-driver) · [Microsoft driver signing requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/pnp-device-installation-signing-requirements--windows-vista-and-later-)
 

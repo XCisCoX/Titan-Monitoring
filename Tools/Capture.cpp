@@ -1,4 +1,6 @@
 #include "Collector/Trace.hpp"
+#include "Collector/ETW/HardwareSources.hpp"
+#include "Collector/LiveFeed.hpp"
 #include "Collector/SymbolEngine/Symbols.hpp"
 #include "CorrelationEngine/Scheduling.hpp"
 #include "CorrelationEngine/DriverProfiler.hpp"
@@ -79,10 +81,12 @@ struct Arguments {
 };
 
 int usage() {
-    std::cerr << "Usage: TitanCLI [--input trace.etl | --record new.etl] [--seconds N]\n"
+    std::cerr << "Usage: TitanCLI [--input trace.etl | --record new.etl | --service-feed] [--seconds N]\n"
                  " [--archive new.titan | --archive-input trace.titan]\n"
                  " [--symbol-dir DIRECTORY]\n"
-                 " [--mode lightweight|balanced|deep] [--stacks] [--pool] [--driver-io] [--circular] [--max-mb N] [--reorder-ms N]\n"
+                 " [--mode lightweight|balanced|deep|custom] [--stacks] [--pool] [--driver-io]\n"
+                 " [--collectors cpu,scheduler,disk,file,network,interrupt,registry,vm] [--buffer-kb N] [--max-buffers N]\n"
+                 " [--circular] [--max-mb N] [--reorder-ms N] | --hardware-sources\n"
                  " [--driver-report] [--compare baseline.etl|baseline.titan] [--workload LABEL] [--boot-analysis]\n"
                  " [--user-only] [--provider {GUID}] [--sdk] [--pid N] [--exclude-pid N]\n"
                  " [--process REGEX] [--exclude-process REGEX]\n"
@@ -94,6 +98,7 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view key = argv[i];
         if (key == L"--user-only") args.trace.system = false;
+        else if (key == L"--service-feed") args.trace.service_feed = true;
         else if (key == L"--stacks") args.trace.stack_sampling = true;
         else if (key == L"--pool") args.trace.pool_tracing = true;
         else if (key == L"--driver-io") args.trace.driver_io = true;
@@ -132,6 +137,34 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
                 if (!integer(value, args.trace.max_recording_mb) || !args.trace.max_recording_mb) return false;
             } else if (key == L"--reorder-ms") {
                 if (!integer(value, args.trace.reorder_ms) || args.trace.reorder_ms > 10'000) return false;
+            } else if (key == L"--buffer-kb") {
+                if (!integer(value, args.trace.buffer_kb) || args.trace.buffer_kb < 16 || args.trace.buffer_kb > 256)
+                    return false;
+            } else if (key == L"--max-buffers") {
+                if (!integer(value, args.trace.max_buffers) || args.trace.max_buffers < 8 || args.trace.max_buffers > 1024)
+                    return false;
+            } else if (key == L"--collectors") {
+                auto& collectors = args.trace.custom;
+                collectors = {false, false, false, false, false, false, false, false};
+                if (value != L"none") {
+                    if (value.empty() || value.back() == L',') return false;
+                    auto rest = value;
+                    while (!rest.empty()) {
+                        const auto comma = rest.find(L',');
+                        const auto name = rest.substr(0, comma);
+                        if (name == L"cpu") collectors.cpu = true;
+                        else if (name == L"scheduler") collectors.scheduler = true;
+                        else if (name == L"disk") collectors.disk = true;
+                        else if (name == L"file") collectors.files = true;
+                        else if (name == L"network") collectors.network = true;
+                        else if (name == L"interrupt") collectors.interrupts = true;
+                        else if (name == L"registry") collectors.registry = true;
+                        else if (name == L"vm") collectors.virtual_memory = true;
+                        else return false;
+                        if (comma == std::wstring_view::npos) break;
+                        rest.remove_prefix(comma + 1);
+                    }
+                }
             } else if (key == L"--provider") {
                 GUID id{};
                 if (FAILED(CLSIDFromString(argv[i], &id))) return false;
@@ -141,6 +174,7 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
                 if (value == L"lightweight") args.trace.mode = Mode::lightweight;
                 else if (value == L"balanced") args.trace.mode = Mode::balanced;
                 else if (value == L"deep") args.trace.mode = Mode::deep;
+                else if (value == L"custom") args.trace.mode = Mode::custom;
                 else return false;
             } else if (key == L"--format") {
                 if (value == L"summary") args.format = Format::summary;
@@ -153,6 +187,9 @@ bool parse(int argc, wchar_t** argv, Arguments& args) {
     }
     if (!args.symbol_dir.empty() && args.archive_input.empty() && args.trace.input.empty()) return false;
     if (args.boot_analysis && args.trace.input.empty() && args.archive_input.empty()) return false;
+    if (args.trace.service_feed && (!args.trace.input.empty() || !args.trace.recording.empty() ||
+        !args.archive_input.empty() || !args.archive_output.empty() || args.trace.stack_sampling ||
+        args.trace.pool_tracing || args.trace.driver_io || !args.trace.providers.empty())) return false;
     if (args.driver_report && args.format == Format::perfetto) return false;
     return args.archive_input.empty() ||
         (args.trace.input.empty() && args.trace.recording.empty() && args.archive_output.empty());
@@ -186,7 +223,7 @@ void print_driver_report(const Arguments& args, const titan::DriverReport& repor
     const auto os = trace.os_major ? std::to_string(trace.os_major) + "." + std::to_string(trace.os_minor) +
         "." + std::to_string(trace.os_build) : std::string{};
     const auto sample_share = [&](const DriverUsage& d) -> std::optional<double> {
-        if (!report.delivered_samples || (!d.samples && !d.active)) return {};
+        if (!d.sampled_window) return {};
         return 100. * d.samples / report.delivered_samples;
     };
     const auto base_match = [&](const DriverUsage& d) -> const DriverUsage* {
@@ -208,7 +245,8 @@ void print_driver_report(const Arguments& args, const titan::DriverReport& repor
                      "sample_interval_100ns,loss_known,events_lost,buffers_lost,partial,workload,baseline_cpu_delta_pp\n";
     else if (args.format == Format::json) {
         std::cout << "{\"schema\":1,\"workload\":" << json(args.workload)
-                  << ",\"source\":" << json(args.archive_input.empty() ? (args.trace.input.empty() ? "live ETW" : "ETL") : "TITAN archive")
+                  << ",\"source\":" << json(args.trace.service_feed ? "LocalSystem feed" :
+                      (args.archive_input.empty() ? (args.trace.input.empty() ? "live ETW" : "ETL") : "TITAN archive"))
                   << ",\"osVersion\":" << (os.empty() ? "null" : json(os)) << ",\"logicalProcessors\":";
         optional_value(report.logical_processors ? std::optional(report.logical_processors) :
                        (trace.logical_processors ? std::optional<std::uint64_t>(trace.logical_processors) : std::nullopt));
@@ -229,6 +267,8 @@ void print_driver_report(const Arguments& args, const titan::DriverReport& repor
         std::cout << ",\"unassignedCpuSamples\":" << report.unassigned_samples
                   << ",\"poolRecords\":" << report.pool_records << ",\"poolUnassigned\":" << report.pool_unknown
                   << ",\"unmatchedPoolFrees\":" << report.unmatched_frees << ",\"correlationDrops\":" << report.correlation_drops
+                  << ",\"ambiguousStackKeys\":" << report.ambiguous_stack_keys
+                  << ",\"unmatchedIrpReturns\":" << report.unmatched_returns
                   << ",\"provenance\":{\"cpu\":\"sampled ETW PerfInfo\",\"interrupts\":\"ETW routine elapsed time\","
                      "\"pool\":\"stack-inferred ETW owner and correlated pool lifetime\","
                      "\"irp\":\"ETW dispatch call to return\"},\"drivers\":[";
@@ -295,6 +335,8 @@ void print_driver_report(const Arguments& args, const titan::DriverReport& repor
             optional_value(d.session_samples ? std::optional(d.session_samples) : std::nullopt);
             std::cout << ",\"sampleSharePct\":"; optional_value(sample_share(d));
             std::cout << ",\"capacityPct\":"; optional_value(d.current_capacity);
+            std::cout << ",\"capacityCoverageSeconds\":";
+            optional_value(d.current_capacity ? std::optional(d.capacity_window_seconds) : std::nullopt);
             std::cout << ",\"exclusiveCpuSeconds\":"; optional_value(d.estimated_cpu_seconds);
             std::cout << ",\"inclusiveSamples\":"; optional_value(d.inclusive_samples ? std::optional(d.inclusive_samples) : std::nullopt);
             std::cout << ",\"windowMeanCpuPct\":"; optional_value(d.cpu_windows ? std::optional(d.cpu_windows->mean) : std::nullopt);
@@ -309,6 +351,29 @@ void print_driver_report(const Arguments& args, const titan::DriverReport& repor
             std::cout << ",\"nonpagedBytes\":"; optional_value(pool(d.pool.nonpaged));
             std::cout << ",\"poolAllocatedBytes\":"; optional_value(pool(d.pool.bytes_allocated));
             std::cout << ",\"poolFreedBytes\":"; optional_value(pool(d.pool.bytes_freed));
+            std::cout << ",\"poolBytesAllocatedPerSecond\":"; optional_value(d.pool.allocated_per_second);
+            std::cout << ",\"poolBytesFreedPerSecond\":"; optional_value(d.pool.freed_per_second);
+            std::cout << ",\"hardwareSourceSamples\":{";
+            bool first_counter = true;
+            for (const auto& [source, samples] : d.pmc_sources) {
+                if (!first_counter) std::cout << ',';
+                first_counter = false;
+                std::cout << '"' << source << "\":" << samples;
+            }
+            std::cout << '}';
+            if (const auto* previous = base_match(d); previous && !report.partial && !baseline->partial) {
+                const auto difference = [](std::optional<double> current, std::optional<double> old) {
+                    return current && old ? std::optional(*current - *old) : std::nullopt;
+                };
+                std::cout << ",\"baseline\":{\"peStamp\":";
+                optional_value(previous->image && previous->image->stamp ? std::optional(previous->image->stamp) : std::nullopt);
+                std::cout << ",\"dpcP99UsDelta\":"; optional_value(difference(p99(d.dpc), p99(previous->dpc)));
+                std::cout << ",\"isrP99UsDelta\":"; optional_value(difference(p99(d.isr), p99(previous->isr)));
+                std::cout << ",\"irpDispatchP99UsDelta\":"; optional_value(difference(p99(d.irp), p99(previous->irp)));
+                std::cout << ",\"poolAllocationRateDelta\":"; optional_value(difference(
+                    d.pool.allocated_per_second, previous->pool.allocated_per_second));
+                std::cout << '}';
+            }
             std::cout << ",\"hotspots\":[";
             bool first_hotspot = true;
             for (const auto& hit : d.hotspots) {
@@ -600,6 +665,18 @@ private:
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--hardware-sources") {
+        std::vector<titan::HardwareSource> sources;
+        if (const auto status = titan::query_hardware_sources(sources)) {
+            std::cerr << "Hardware profile source discovery returned Windows status " << status << '\n';
+            return 1;
+        }
+        if (sources.empty()) std::cout << "No hardware profile sources reported by Windows.\n";
+        for (const auto& source : sources)
+            std::cout << source.id << '\t' << source.name << '\t' << source.minimum_interval
+                      << '\t' << source.maximum_interval << '\n';
+        return 0;
+    }
     Arguments args;
     if (!parse(argc, argv, args)) return usage();
     SetConsoleCtrlHandler(console, TRUE);
@@ -632,7 +709,9 @@ int wmain(int argc, wchar_t** argv) {
                 throw;
             }
         };
-        if (!args.archive_input.empty()) {
+        if (args.trace.service_feed) {
+            status = titan::live::consume(sink, stop_source.get_token(), stats);
+        } else if (!args.archive_input.empty()) {
             stats = titan::replay_archive(args.archive_input, sink, stop_source.get_token(), -INFINITY, INFINITY, &stats);
         } else {
             status = titan::run_trace(args.trace, sink, stop_source.get_token(), stats);

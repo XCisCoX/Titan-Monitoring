@@ -8,6 +8,7 @@
 
 namespace titan {
 constexpr std::uint32_t unknown_id = UINT32_MAX;
+constexpr std::uint32_t reconciled_image_flag = 1u << 29;
 
 enum class Kind {
     unknown, process_start, process_end, thread_start, thread_end, image_load, image_unload,
@@ -74,6 +75,7 @@ struct TraceStats {
     std::uint64_t reorder_forced{}, late_delivered{};
     std::uint64_t live_delivery_lost{};
     std::uint32_t os_major{}, os_minor{}, os_build{}, logical_processors{};
+    std::uint32_t service_pid{unknown_id};
     std::int64_t boot_filetime{}, start_filetime{};
 };
 

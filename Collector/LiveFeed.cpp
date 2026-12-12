@@ -1,5 +1,6 @@
 #include "Collector/LiveFeed.hpp"
 #include "Collector/ETW/Decode.hpp"
+#include "Collector/ETW/HardwareSources.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -40,7 +41,7 @@ struct Handle {
     ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
 };
 
-DWORD verify_server(HANDLE pipe) {
+DWORD verify_server(HANDLE pipe, std::uint32_t& service_pid) {
     ULONG pid{};
     if (!GetNamedPipeServerProcessId(pipe, &pid)) return GetLastError();
     struct ScHandle {
@@ -54,7 +55,9 @@ DWORD verify_server(HANDLE pipe) {
     DWORD used{};
     if (!QueryServiceStatusEx(service.value, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status),
                               sizeof(status), &used)) return GetLastError();
-    return status.dwCurrentState == SERVICE_RUNNING && pid == status.dwProcessId ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+    if (status.dwCurrentState != SERVICE_RUNNING || pid != status.dwProcessId) return ERROR_ACCESS_DENIED;
+    service_pid = pid;
+    return ERROR_SUCCESS;
 }
 
 DWORD read_exact(HANDLE pipe, HANDLE wake, HANDLE cancel, void* output, DWORD size) {
@@ -210,11 +213,14 @@ DWORD consume(const std::function<void(const Event&)>& sink, std::stop_token sto
         if (WaitForSingleObject(cancel.value, 150) == WAIT_OBJECT_0) return ERROR_SUCCESS;
     } while (GetTickCount64() < deadline);
     if (pipe.value == INVALID_HANDLE_VALUE) return error;
-    if (const auto trust = verify_server(pipe.value); trust) return trust;
+    if (const auto trust = verify_server(pipe.value, stats.service_pid); trust) return trust;
+    stats.logical_processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 
     std::vector<unsigned char> data;
     std::int64_t last_raw{};
     double last_seconds{};
+    bool need_interval = true;
+    ULONGLONG next_interval_query{};
     while (!stop.stop_requested()) {
         Header header{};
         error = read_exact(pipe.value, wake.value, cancel.value, &header, sizeof(header));
@@ -224,6 +230,10 @@ DWORD consume(const std::function<void(const Event&)>& sink, std::stop_token sto
             header.origin <= 0 || header.loss_known > 1) return ERROR_INVALID_DATA;
 
         const auto prior_drops = stats.live_delivery_lost;
+        if (header.events_lost > stats.events_lost || header.buffers_lost > stats.buffers_lost) {
+            need_interval = true;
+            next_interval_query = 0;
+        }
         stats.clock_frequency = header.frequency;
         stats.clock_type = header.clock_type;
         stats.origin = header.origin;
@@ -238,6 +248,8 @@ DWORD consume(const std::function<void(const Event&)>& sink, std::stop_token sto
             gap.seconds = last_seconds;
             gap.name = "Live feed dropped records";
             sink(gap);
+            need_interval = true;
+            next_interval_query = 0;
         }
 
         data.resize(header.bytes);
@@ -247,6 +259,29 @@ DWORD consume(const std::function<void(const Event&)>& sink, std::stop_token sto
         for (std::uint32_t i = 0; i < header.count; ++i) {
             Event record;
             if (!decode(bytes, record)) return ERROR_INVALID_DATA;
+            if (record.kind == Kind::loss) {
+                need_interval = true;
+                next_interval_query = 0;
+            } else if (record.kind == Kind::profile_interval) {
+                need_interval = false;
+            } else if (need_interval && record.kind == Kind::sample) {
+                const auto now = GetTickCount64();
+                if (now >= next_interval_query) {
+                    next_interval_query = now + 5000;
+                    if (const auto interval = query_time_profile_interval()) {
+                        Event configuration;
+                        configuration.kind = Kind::profile_interval;
+                        configuration.raw = record.raw;
+                        configuration.seconds = record.seconds;
+                        configuration.peer = stats.logical_processors ? stats.logical_processors : unknown_id;
+                        configuration.has_value = true;
+                        configuration.value = interval;
+                        configuration.name = "Windows time-profile interval queried for this live view";
+                        sink(configuration);
+                        need_interval = false;
+                    }
+                }
+            }
             if (record.raw >= last_raw) {
                 last_raw = record.raw;
                 last_seconds = record.seconds;

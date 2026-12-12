@@ -1,5 +1,7 @@
 # Capabilities
 
+The [driver capability matrix](Documentation/DriverCapabilityMatrix.md) records the current profiling metrics, source requirements, accuracy classifications and validation status. The [driver profiling guide](Documentation/DriverProfiling.md) covers the Drivers tab, capture modes, recording, comparison, boot import and the controlled workload fixture.
+
 | Area | Implemented | Validation or scope |
 |---|---|---|
 | ETW clocks and replay | Raw QPC and system-time ETL, native report of frequency, out-of-order count, loss, clock origin and incomplete files | Microsoft QPC ETL replay tested |

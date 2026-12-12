@@ -71,9 +71,19 @@ int main() {
     tracker.consume(image(Kind::image_unload, 10, driver_base, "third.sys", 8));
     tracker.consume(image(Kind::image_load, 9, driver_base, "third.sys", 8));
     CHECK(!tracker.resolve(driver_base, 11'000));
+    auto inventory = image(Kind::image_load, 10, driver_base, "fourth.sys", 0);
+    inventory.source_flags = reconciled_image_flag;
+    inventory.rundown = true;
+    tracker.consume(inventory);
+    CHECK(tracker.resolve(driver_base, 10'000)->image->path == "fourth.sys");
+    auto other_snapshot = image(Kind::image_unload, 12, driver_base, "fourth.sys", 0);
+    other_snapshot.source_flags = reconciled_image_flag;
+    tracker.consume(other_snapshot);
+    const auto retired = tracker.resolve(driver_base, 11'000);
+    CHECK(retired && retired->image->end_raw == 12'000 && !retired->image->unload_seconds);
 
     EVENT_RECORD record{};
-    record.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER;
+    record.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER | EVENT_HEADER_FLAG_CLASSIC_HEADER;
     record.EventHeader.ProviderId = pool_provider;
     record.EventHeader.EventDescriptor.Version = 2;
     record.EventHeader.EventDescriptor.Opcode = 32;
@@ -96,6 +106,20 @@ int main() {
     put(payload, 12, std::uint16_t{17});
     record.UserDataLength = 16;
     CHECK(decode(record, decoded) && decoded.kind == Kind::pmc_sample && decoded.id == 17 && decoded.tid == 20);
+    record.EventHeader.ProviderId = GUID{0x3d6fa8d4,0xfe05,0x11d0,{0x9d,0xda,0x00,0xc0,0x4f,0xd7,0xba,0x7c}};
+    record.EventHeader.EventDescriptor.Opcode = 34;
+    std::array<unsigned char, 36> dispatch{};
+    put(dispatch, 0, std::uint32_t{3});
+    put(dispatch, 8, std::uint64_t{driver_base + 16});
+    put(dispatch, 24, std::uint64_t{other_base});
+    put(dispatch, 32, std::uint32_t{17});
+    record.UserData = dispatch.data();
+    record.UserDataLength = static_cast<USHORT>(dispatch.size());
+    decoded = {};
+    CHECK(decode(record, decoded) && decoded.kind == Kind::irp_call && decoded.id == 3 &&
+        decoded.address == driver_base + 16 && decoded.source_sequence == other_base && decoded.value == 17);
+    record.UserDataLength = static_cast<USHORT>(dispatch.size() - 1);
+    CHECK(!decode(record, decoded));
 
     Capture capture;
     capture.add(image(Kind::image_load, 0, kernel_base, "ntoskrnl.exe"));
@@ -117,6 +141,9 @@ int main() {
     capture.add(stack);
     auto unknown = event(Kind::sample, 1.2, 0x1234);
     capture.add(unknown);
+    auto idle = event(Kind::sample, 1.3, kernel_base + 16);
+    idle.tid = 0;
+    capture.add(idle);
     auto alloc = event(Kind::pool_allocate, 1.4, kernel_base + 0x100000);
     alloc.has_value = true;
     alloc.value = 4096;
@@ -162,15 +189,21 @@ int main() {
     capture.add(event(Kind::unknown, 4));
     const auto report = capture.finish();
     const auto& driver = find(report, "example.sys");
-    CHECK(report.kernel_samples == 1 && report.unassigned_samples == 1 && report.delivered_samples == 2);
+    CHECK(report.kernel_samples == 1 && report.unassigned_samples == 1 && report.delivered_samples == 3);
+    CHECK(find(report, "ntoskrnl.exe").session_samples == 0);
     CHECK(driver.session_samples == 1 && driver.inclusive_samples == 1 && driver.stack_samples == 1);
     CHECK(driver.hotspots.size() == 1 && driver.hotspots.front().inclusive == 1);
     CHECK(find(report, "other.sys").inclusive_samples == 1);
     CHECK(driver.estimated_cpu_seconds == .001 && driver.processors.front().first == 65);
-    CHECK(!driver.current_capacity && driver.cpu_windows && driver.cpu_windows->maximum == .05);
+    CHECK(driver.current_capacity == .05 && driver.capacity_window_seconds == 1 &&
+        driver.cpu_windows && driver.cpu_windows->maximum == .05);
     CHECK(driver.pool.nonpaged == 0 && driver.pool.peak == 4096 && driver.pool.frees == 1 &&
           driver.pool.bytes_freed == 4096 && driver.pool.lifetimes && report.unmatched_frees == 1);
+    CHECK(driver.pool.recent_events.size() == 2 && driver.pool.recent_events.front().allocation &&
+        driver.pool.recent_events.front().caller_rva == 64 && driver.pool.recent_events.back().lifetime);
     CHECK(driver.dpc.recent && driver.dpc.recent->p99 == .0002 && driver.isr.count == 0);
+    CHECK(driver.dpc.maximum_seconds == 2.5 && driver.dpc.maximum_rva == 32 &&
+        driver.interrupt_routines.front().events == 1);
     CHECK(driver.irp.count == 1 && driver.irp.timed == 1 && driver.irp_major.front().first == 3);
     CHECK(driver.pmc_sources.size() == 1 && driver.pmc_sources.front().first == 17);
     capture.add(event(Kind::loss, 4.1));
