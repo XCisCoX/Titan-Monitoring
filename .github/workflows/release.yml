@@ -138,6 +138,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
             --title "Titan Monitor $VERSION" \
             --notes "Automated test-signed build of Titan Monitor $VERSION. Windows setup includes the test-signed driver; Linux ships the archive/replay CLI as a Debian package." \
             dist/*
