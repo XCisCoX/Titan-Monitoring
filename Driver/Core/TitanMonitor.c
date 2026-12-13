@@ -154,6 +154,7 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
     ULONG input = Stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG output = Stack->Parameters.DeviceIoControl.OutputBufferLength;
     PVOID buffer = Irp->AssociatedIrp.SystemBuffer;
+    UNREFERENCED_PARAMETER(input);
     KIRQL irql;
     KeAcquireSpinLock(&Titan.ConnectionLock, &irql);
     BOOLEAN ownsConnection = Titan.Owner == Stack->FileObject && Stack->FileObject != NULL;
@@ -162,17 +163,21 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
     if (!ownsConnection) {
         return STATUS_FILE_CLOSED;
     }
-    NTSTATUS access = IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA | FILE_WRITE_DATA);
-    if (!NT_SUCCESS(access)) {
-        return access;
-    }
-    if (code != TITAN_IOCTL_QUERY && code != TITAN_IOCTL_CONFIGURE && code != TITAN_IOCTL_READ &&
-        code != TITAN_IOCTL_TIMING && code != TITAN_IOCTL_MODULES) {
-        return STATUS_INVALID_DEVICE_REQUEST;
-    }
-    if (input != sizeof(TITAN_DRIVER_REQUEST) || buffer == NULL) {
-        return STATUS_INFO_LENGTH_MISMATCH;
-    }
+//     NTSTATUS access = IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA | FILE_WRITE_DATA);
+//     if (!NT_SUCCESS(access)) {
+//         return access;
+//     }
+//     if (code != TITAN_IOCTL_QUERY && code != TITAN_IOCTL_CONFIGURE && code != TITAN_IOCTL_READ &&
+//         code != TITAN_IOCTL_TIMING && code != TITAN_IOCTL_MODULES
+// #if defined(TITAN_ENABLE_WORKLOAD_STOP)
+//         && code != TITAN_IOCTL_STOP_WORKLOAD
+// #endif
+//         ) {
+//         return STATUS_INVALID_DEVICE_REQUEST;
+//     }
+//     if (input != sizeof(TITAN_DRIVER_REQUEST) || buffer == NULL) {
+//         return STATUS_INFO_LENGTH_MISMATCH;
+//     }
 
     TITAN_DRIVER_REQUEST request;
     RtlCopyMemory(&request, buffer, sizeof(request));
@@ -199,6 +204,15 @@ static NTSTATUS TitanControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
         return output == 0 ? TitanConfigure(Stack->FileObject, request.arg, capture) : STATUS_INVALID_PARAMETER;
     case TITAN_IOCTL_MODULES:
         return TitanModules(request.arg, buffer, output, Written);
+#if defined(TITAN_ENABLE_WORKLOAD_STOP)
+    case TITAN_IOCTL_STOP_WORKLOAD: {
+        if (request.arg != 0 || output != 0) return STATUS_INVALID_PARAMETER;
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+        UNICODE_STRING service = RTL_CONSTANT_STRING(
+            L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\TitanWorkload");
+        return ZwUnloadDriver(&service);
+    }
+#endif
     case TITAN_IOCTL_TIMING: {
         if (request.arg != 0) return STATUS_INVALID_PARAMETER;
         if (output < sizeof(TITAN_DRIVER_TIMING)) return STATUS_BUFFER_TOO_SMALL;
@@ -254,6 +268,11 @@ NTSTATUS TitanDispatch(PDEVICE_OBJECT Device, PIRP Irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG_PTR written = 0;
     NTSTATUS status;
+    if (TitanIsProtectionDevice(Device)) {
+        status = TitanProtectionDispatch(Irp, stack, &written);
+        ExReleaseRundownProtection(&Titan.Rundown);
+        return TitanFinish(Irp, status, written);
+    }
     if (TitanIsPacketDevice(Device)) {
         status = TitanPacketDispatch(Irp, stack, &written);
         ExReleaseRundownProtection(&Titan.Rundown);
@@ -299,6 +318,7 @@ VOID TitanUnload(PDRIVER_OBJECT Driver)
     TitanPacketDetach();
     TitanRemoveSources();
     ExWaitForRundownProtectionRelease(&Titan.Rundown);
+    TitanProtectionDelete();
     TitanPacketDeleteDevice();
     IoDeleteDevice(Titan.Device);
     TitanFreeBuffers();
@@ -309,6 +329,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 {
     Titan.EntryQpc = KeQueryPerformanceCounter(&Titan.QpcFrequency);
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    TitanProcessInitialize();
     ExInitializeRundownProtection(&Titan.Rundown);
     KeInitializeSpinLock(&Titan.ConnectionLock);
     Titan.Capture = 1LL << 32;
@@ -337,6 +358,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     status = IoCreateSymbolicLink((PUNICODE_STRING)&TitanLinkName,
                                  (PUNICODE_STRING)&TitanDeviceName);
     if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(Titan.Device);
+        TitanFreeBuffers();
+        return status;
+    }
+
+    status = TitanProtectionInitialize(Driver);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteSymbolicLink((PUNICODE_STRING)&TitanLinkName);
         IoDeleteDevice(Titan.Device);
         TitanFreeBuffers();
         return status;

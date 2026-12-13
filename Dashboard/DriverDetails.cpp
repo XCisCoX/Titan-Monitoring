@@ -7,8 +7,6 @@
 
 #include <imgui.h>
 
-#include <objbase.h>
-#include <shellapi.h>
 
 #include <algorithm>
 #include <array>
@@ -209,25 +207,10 @@ DriverControlResult elevated_stop(const DriverControlResult& confirmed) {
     if (confirmed.image.find(L'"') != std::wstring::npos ||
         confirmed.service.find_first_of(L"\"\\/") != std::wstring::npos)
         return driver_error("Invalid driver identity.", ERROR_INVALID_NAME);
-    std::wstring exe(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    if (!length || length >= exe.size()) return driver_error("Could not find TITAN.", ERROR_BAD_PATHNAME);
-    exe.resize(length);
     const auto args = L"--stop-driver-service \"" + confirmed.image + L"\" \"" + confirmed.service + L"\"";
-    SHELLEXECUTEINFOW request{};
-    request.cbSize = sizeof(request);
-    request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-    request.lpVerb = L"runas";
-    request.lpFile = exe.c_str();
-    request.lpParameters = args.c_str();
-    request.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&request)) return driver_error("Administrator approval did not complete.", GetLastError());
-    if (!request.hProcess) return driver_error("Windows returned no stop process.", ERROR_INVALID_HANDLE);
     DWORD code{};
-    const auto wait = WaitForSingleObject(request.hProcess, 30000);
-    if (wait == WAIT_OBJECT_0 && !GetExitCodeProcess(request.hProcess, &code)) code = GetLastError();
-    CloseHandle(request.hProcess);
-    if (wait != WAIT_OBJECT_0) return driver_error("The elevated driver stop did not finish in time.", ERROR_TIMEOUT);
+    if (const auto error = run_elevated_dashboard_action(args, code))
+        return driver_error("The elevated driver stop did not complete.", error);
     if (code) return driver_error("Windows could not stop the driver.", code);
     return {{}, {}, "Windows reports the driver service stopped."};
 }
@@ -287,12 +270,7 @@ private:
         try {
             operation_ = std::async(std::launch::async,
                 [path = selected_, confirmed = std::move(confirmed)] {
-                    if (confirmed.elevation) {
-                        const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                        const auto result = elevated_stop(confirmed);
-                        if (SUCCEEDED(initialized)) CoUninitialize();
-                        return result;
-                    }
+                    if (confirmed.elevation) return elevated_stop(confirmed);
                     return validate_and_control(path, confirmed.service, confirmed.image);
                 });
         } catch (const std::exception&) {

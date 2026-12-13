@@ -29,7 +29,7 @@ add_library(titan_dashboard_icon OBJECT TitanDashboard.rc)
 set_source_files_properties(TitanDashboard.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/TitanDashboard.ico")
 add_executable(TitanDashboard WIN32 Dashboard.cpp Native.cpp Session.cpp Performance.cpp ProcessActions.cpp
-    ExecutionActions.cpp ProcessIcons.cpp DriverDetails.cpp DriverIdentity.cpp DriverProfileView.cpp NetworkActivity.cpp TraceOverview.cpp
+    DriverProcess.cpp ExecutionActions.cpp ProcessIcons.cpp DriverDetails.cpp DriverIdentity.cpp DriverProfileView.cpp NetworkActivity.cpp TraceOverview.cpp
     PacketDecode.cpp PacketFile.cpp PacketInspector.cpp PacketTcp.cpp
     TlsCrypto.cpp TlsRecords.cpp WfpCapture.cpp $<TARGET_OBJECTS:titan_dashboard_icon>)
 target_compile_features(TitanDashboard PRIVATE cxx_std_23)
@@ -45,7 +45,7 @@ endif()
 install(TARGETS TitanDashboard RUNTIME DESTINATION bin COMPONENT dashboard)
 if(BUILD_TESTING)
     add_executable(TitanProcessActionTests "${PROJECT_SOURCE_DIR}/Tests/ProcessActions.cpp"
-        ProcessActions.cpp ExecutionActions.cpp)
+        ProcessActions.cpp DriverProcess.cpp ExecutionActions.cpp)
     target_include_directories(TitanProcessActionTests PRIVATE "${PROJECT_SOURCE_DIR}")
     titan_unicode(TitanProcessActionTests)
     add_test(NAME process-action COMMAND TitanProcessActionTests)

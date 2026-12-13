@@ -5,6 +5,8 @@
 #include <commdlg.h>
 #include <d3d11.h>
 #include <dwmapi.h>
+#include <objbase.h>
+#include <shellapi.h>
 #include <wrl/client.h>
 
 #include <imgui.h>
@@ -19,6 +21,37 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 namespace titan::dashboard {
+DWORD run_elevated_dashboard_action(const std::wstring& arguments, DWORD& action_status) {
+    std::wstring executable(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!length || length >= executable.size()) return ERROR_BAD_PATHNAME;
+    executable.resize(length);
+
+    const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    struct Apartment {
+        HRESULT initialized;
+        ~Apartment() { if (SUCCEEDED(initialized)) CoUninitialize(); }
+    } apartment{initialized};
+    SHELLEXECUTEINFOW request{};
+    request.cbSize = sizeof(request);
+    request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    request.lpVerb = L"runas";
+    request.lpFile = executable.c_str();
+    request.lpParameters = arguments.c_str();
+    request.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&request)) return GetLastError();
+    if (!request.hProcess) return ERROR_INVALID_HANDLE;
+    const auto wait = WaitForSingleObject(request.hProcess, 30000);
+    DWORD status{};
+    if (wait == WAIT_OBJECT_0) {
+        if (!GetExitCodeProcess(request.hProcess, &action_status)) status = GetLastError();
+    } else {
+        status = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+    }
+    CloseHandle(request.hProcess);
+    return status;
+}
+
 namespace {
 
 using Microsoft::WRL::ComPtr;

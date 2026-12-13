@@ -1,6 +1,7 @@
 #include "Dashboard/Performance.hpp"
 #include "Dashboard/NetworkActivity.hpp"
 #include "Dashboard/ProcessActions.hpp"
+#include "Dashboard/DriverProcess.hpp"
 #include "Dashboard/ExecutionActions.hpp"
 #include "Dashboard/Native.hpp"
 #include "Dashboard/ProcessIcons.hpp"
@@ -54,11 +55,13 @@ struct Metric {
 struct ProcessReadings {
     DWORD threads{};
     double cpu{missing}, memory{missing}, io{missing}, rx{missing}, tx{missing};
+    double disk_read{missing}, disk_write{missing};
 };
 struct App : ProcessReadings {
-    explicit App(const PROCESSENTRY32W& entry)
-        : name(utf8(entry.szExeFile)), pid(entry.th32ProcessID), parent_pid(entry.th32ParentProcessID) {
-        threads = entry.cntThreads;
+    explicit App(const DriverProcess& entry)
+        : name(utf8(entry.name)), path(entry.path), pid(entry.pid), parent_pid(entry.parent_pid),
+          creation(entry.creation) {
+        threads = entry.thread_count;
     }
 
     std::string name;
@@ -189,7 +192,8 @@ void add_reading(double& total, double value) {
 void add_readings(ProcessReadings& total, const ProcessReadings& row) {
     total.threads += row.threads;
     constexpr double ProcessReadings::* metrics[] = {&ProcessReadings::cpu, &ProcessReadings::memory,
-        &ProcessReadings::io, &ProcessReadings::rx, &ProcessReadings::tx};
+        &ProcessReadings::io, &ProcessReadings::rx, &ProcessReadings::tx,
+        &ProcessReadings::disk_read, &ProcessReadings::disk_write};
     for (const auto metric : metrics) add_reading(total.*metric, row.*metric);
 }
 
@@ -310,75 +314,55 @@ private:
 };
 
 bool process_activity(PerformanceSnapshot& snapshot, std::unordered_map<DWORD, Timing>& prior, double interval) {
-    HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (list == INVALID_HANDLE_VALUE) { prior.clear(); return false; }
-    struct Release {
-        HANDLE handle;
-        ~Release() { CloseHandle(handle); }
-    } release{list};
-    PROCESSENTRY32W entry{};
-    entry.dwSize = sizeof(entry);
-    if (!Process32FirstW(list, &entry)) { prior.clear(); return false; }
+    std::vector<DriverProcess> processes;
+    DWORD error{};
+    if (!read_process_snapshot(processes, error)) {
+        prior.clear();
+        return false;
+    }
+
+    LARGE_INTEGER observed{};
+    QueryPerformanceCounter(&observed);
     std::unordered_map<DWORD, Timing> next;
-    do {
-        if (entry.th32ProcessID == 0) continue;
+    next.reserve(processes.size());
+    snapshot.apps.reserve(processes.size());
+    for (const auto& entry : processes) {
+        if (entry.pid == 0) continue;
         App app(entry);
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, app.pid);
-        if (process) {
-            Release process_handle{process};
-            FILETIME creation{}, exit{}, kernel{}, user{};
-            if (GetProcessTimes(process, &creation, &exit, &kernel, &user)) {
-                Timing current{filetime_ticks(creation), filetime_ticks(kernel) + filetime_ticks(user)};
-                IO_COUNTERS io{};
-                if (GetProcessIoCounters(process, &io)) {
-                    current.read = io.ReadTransferCount;
-                    current.write = io.WriteTransferCount;
-                    current.io_known = true;
-                }
-                app.creation = current.creation;
-                const auto old = prior.find(app.pid);
-                if (old != prior.end() && old->second.creation == current.creation) {
-                    current.first_observed = old->second.first_observed;
-                    current.role = old->second.role;
-                } else {
-                    LARGE_INTEGER now{};
-                    QueryPerformanceCounter(&now);
-                    current.first_observed = now.QuadPart;
-                }
-                app.first_observed = current.first_observed;
-                app.role = current.role;
-                if (old != prior.end() && old->second.creation == current.creation && !old->second.path.empty()) {
-                    current.path = old->second.path;
-                } else {
-                    std::wstring path(32768, L'\0');
-                    DWORD size = static_cast<DWORD>(path.size());
-                    if (QueryFullProcessImageNameW(process, 0, path.data(), &size)) {
-                        path.resize(size);
-                        current.path = std::move(path);
-                    }
-                }
-                app.path = current.path;
-                if (old != prior.end() && old->second.creation == current.creation &&
-                    old->second.time <= current.time && interval > 0 && snapshot.cores) {
-                    const double capacity = interval * 10'000'000. * snapshot.cores;
-                    app.cpu = std::clamp(100. * static_cast<double>(current.time - old->second.time) / capacity, 0., 100.);
-                    if (current.io_known && old->second.io_known && current.read >= old->second.read &&
-                        current.write >= old->second.write) {
-                        app.io = (static_cast<double>(current.read - old->second.read) +
-                                  static_cast<double>(current.write - old->second.write)) / (interval * mib);
-                    }
-                }
-                next.emplace(app.pid, std::move(current));
-            }
-            PROCESS_MEMORY_COUNTERS memory{};
-            if (GetProcessMemoryInfo(process, &memory, sizeof(memory)))
-                app.memory = memory.WorkingSetSize / mib;
+        Timing current{entry.creation, entry.kernel_time + entry.user_time};
+        current.read = entry.read_bytes;
+        current.write = entry.write_bytes;
+        current.io_known = true;
+        current.path = entry.path;
+
+        const auto old = prior.find(app.pid);
+        if (old != prior.end() && old->second.creation == current.creation) {
+            current.first_observed = old->second.first_observed;
+            current.role = old->second.role;
+        } else {
+            current.first_observed = observed.QuadPart;
         }
+        app.first_observed = current.first_observed;
+        app.role = current.role;
+        app.path = current.path;
+        app.memory = static_cast<double>(entry.working_set) / mib;
+
+        if (old != prior.end() && old->second.creation == current.creation &&
+            old->second.time <= current.time && interval > 0 && snapshot.cores) {
+            const double capacity = interval * 10'000'000. * snapshot.cores;
+            app.cpu = std::clamp(100. * static_cast<double>(current.time - old->second.time) / capacity, 0., 100.);
+            if (old->second.io_known && current.read >= old->second.read &&
+                current.write >= old->second.write) {
+                app.disk_read = static_cast<double>(current.read - old->second.read) / (interval * mib);
+                app.disk_write = static_cast<double>(current.write - old->second.write) / (interval * mib);
+                app.io = app.disk_read + app.disk_write;
+            }
+        }
+        next.emplace(app.pid, std::move(current));
         snapshot.apps.push_back(std::move(app));
-    } while (Process32NextW(list, &entry));
-    const bool complete = GetLastError() == ERROR_NO_MORE_FILES;
+    }
     prior = std::move(next);
-    return complete;
+    return true;
 }
 
 const char* chromium_role(const wchar_t* command) {
@@ -625,58 +609,28 @@ private:
 
 void sample_threads(PerformanceSnapshot& output, ProcessIdentity identity, std::vector<ThreadSample>& prior,
                     double interval) {
-    const HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (list == INVALID_HANDLE_VALUE) { output.thread_error = GetLastError(); return; }
-    struct Close {
-        HANDLE value;
-        ~Close() { if (value) CloseHandle(value); }
-    } snapshot{list}, process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, identity.pid)};
-    DWORD error = ERROR_SUCCESS;
-    FILETIME creation{}, exit{}, kernel{}, user{};
-    if (!process.value || !GetProcessTimes(process.value, &creation, &exit, &kernel, &user)) {
-        output.thread_error = GetLastError();
+    std::vector<DriverThread> threads;
+    DWORD error{};
+    if (!read_thread_snapshot(identity.pid, threads, error)) {
+        output.thread_error = error;
         return;
     }
-    if (filetime_ticks(creation) != identity.creation || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) {
-        output.thread_error = ERROR_NOT_FOUND;
-        return;
-    }
-    THREADENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    if (Thread32First(list, &entry)) {
-        do {
-            if (entry.th32OwnerProcessID != identity.pid) continue;
-            ThreadSample row;
-            row.tid = entry.th32ThreadID;
-            row.base_priority = entry.tpBasePri;
-            Close thread{OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, row.tid)};
-            if (thread.value && GetProcessIdOfThread(thread.value) == identity.pid &&
-                GetThreadTimes(thread.value, &creation, &exit, &kernel, &user) &&
-                WaitForSingleObject(thread.value, 0) == WAIT_TIMEOUT) {
-                row.creation = filetime_ticks(creation);
-                row.kernel = filetime_ticks(kernel);
-                row.user = filetime_ticks(user);
-                row.cycles_known = QueryThreadCycleTime(thread.value, &row.cycles) != FALSE;
-                PWSTR description{};
-                if (SUCCEEDED(GetThreadDescription(thread.value, &description)) && description) {
-                    row.name = utf8(description);
-                    LocalFree(description);
-                }
-                const auto old = std::ranges::find(prior, row.tid, &ThreadSample::tid);
-                if (old != prior.end() && row.creation == old->creation && interval > 0 &&
-                    row.kernel >= old->kernel && row.user >= old->user) {
-                    const auto elapsed = (row.kernel - old->kernel) + (row.user - old->user);
-                    row.cpu = std::clamp(static_cast<double>(elapsed) / (100'000. * interval), 0., 100.);
-                }
-            }
-            output.threads.push_back(std::move(row));
-        } while (Thread32Next(list, &entry));
-        error = GetLastError();
-    } else error = GetLastError();
-    if (error != ERROR_NO_MORE_FILES) output.thread_error = error;
-    if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) {
-        output.threads.clear();
-        output.thread_error = ERROR_NOT_FOUND;
+
+    output.threads.reserve(threads.size());
+    for (const auto& entry : threads) {
+        ThreadSample row;
+        row.tid = entry.tid;
+        row.creation = entry.creation;
+        row.kernel = entry.kernel_time;
+        row.user = entry.user_time;
+        row.base_priority = entry.base_priority;
+        const auto old = std::ranges::find(prior, row.tid, &ThreadSample::tid);
+        if (old != prior.end() && row.creation == old->creation && interval > 0 &&
+            row.kernel >= old->kernel && row.user >= old->user) {
+            const auto elapsed = (row.kernel - old->kernel) + (row.user - old->user);
+            row.cpu = std::clamp(static_cast<double>(elapsed) / (100'000. * interval), 0., 100.);
+        }
+        output.threads.push_back(std::move(row));
     }
     prior = output.threads;
 }
@@ -1187,7 +1141,7 @@ public:
     }
 
 private:
-    enum class Action { end, suspend, resume };
+    enum class Action { end, end_elevated, suspend, resume };
     struct ActionRequest {
         Action action;
         std::vector<App> apps;
@@ -1474,6 +1428,8 @@ private:
             std::ranges::stable_sort(ending, {}, [](const App& app) { return app.identity() != app.group_root; });
             queue_action({Action::end, std::move(ending), {}, group ? group : ""});
         }
+        if (ImGui::MenuItem("End as administrator...", nullptr, false, !group && targets.size() == 1))
+            queue_action({Action::end_elevated, targets, {}, {}});
     }
 
     void queue_action(ActionRequest request) {
@@ -1503,13 +1459,29 @@ private:
     }
 
     std::string perform_action(const ActionRequest& request) {
+        if (request.action == Action::end_elevated) {
+            if (request.apps.size() != 1) return "Select one process for an administrator request.";
+            const auto& app = request.apps.front();
+            const auto target = app.identity();
+            DWORD status{};
+            if (const auto error = run_elevated_dashboard_action(L"--end-process-admin " +
+                    std::to_wstring(target.pid) + L" " + std::to_wstring(target.creation), status)) {
+                if (error == ERROR_CANCELLED) return "Administrator approval was canceled.";
+                return "Administrator request failed. " + utf8(windows_error(error));
+            }
+            if (status == ERROR_ACCESS_DISABLED_BY_POLICY)
+                return app.name + " is a Windows critical or protected process.";
+            if (status == ERROR_NOT_FOUND) return app.name + " exited or its process identity changed.";
+            if (status) return "Windows rejected the end request for " + app.name + ". " + utf8(windows_error(status));
+            return "End request accepted for " + app.name + " (" + std::to_string(target.pid) + ").";
+        }
         std::size_t done{}, failed{};
         std::string errors;
-        const auto result_for = [&](bool ok, DWORD error, const std::string& name) {
+        const auto result_for = [&](bool ok, DWORD error, const std::string& name, const char* reason = nullptr) {
             if (ok) { ++done; return; }
             if (++failed <= 3) {
                 if (!errors.empty()) errors += "\n";
-            errors += name + " - " + utf8(windows_error(error ? error : ERROR_ACCESS_DENIED));
+                errors += name + " - " + (reason ? reason : utf8(windows_error(error ? error : ERROR_ACCESS_DENIED)));
             }
         };
         if (request.thread) {
@@ -1520,11 +1492,28 @@ private:
         for (const auto& app : request.apps) {
             const auto name = app.name + " (" + std::to_string(app.pid) + ")";
             if (request.action == Action::end) {
-                const auto outcome = end_process(app.identity());
-                const auto accepted = outcome.status == EndProcessStatus::ended || outcome.status == EndProcessStatus::requested;
-                DWORD error = outcome.error;
-                if (outcome.status == EndProcessStatus::changed) error = ERROR_NOT_FOUND;
-                result_for(accepted, error, name);
+                const auto target = app.identity();
+                const auto outcome = end_process(target);
+                auto error = end_process_error(outcome);
+                if (error == ERROR_ELEVATION_REQUIRED) {
+                    DWORD elevated_status{};
+                    const auto launch = run_elevated_dashboard_action(L"--end-process-admin " +
+                        std::to_wstring(target.pid) + L" " + std::to_wstring(target.creation), elevated_status);
+                    if (launch == ERROR_CANCELLED) {
+                        result_for(false, ERROR_CANCELLED, name, "Administrator approval was canceled");
+                        continue;
+                    }
+                    if (launch) {
+                        result_for(false, launch, name);
+                        continue;
+                    }
+                    error = elevated_status;
+                }
+                const char* reason = outcome.status == EndProcessStatus::critical_process ? "Windows critical process" :
+                    outcome.status == EndProcessStatus::protected_process ? "Windows protected process" :
+                    error == ERROR_ACCESS_DISABLED_BY_POLICY ? "Windows critical or protected process" :
+                    error == ERROR_NOT_FOUND ? "Process exited or its identity changed" : nullptr;
+                result_for(!error, error, name, reason);
             } else {
                 const auto outcome = request.action == Action::suspend ?
                     execution_.suspend(app.identity()) : execution_.resume(app.identity());
@@ -1613,7 +1602,8 @@ private:
         if (!ImGui::BeginPopupModal("Confirm action", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
         if (pending_) {
             const auto& request = *pending_;
-            const bool ending = request.action == Action::end;
+            const bool elevated = request.action == Action::end_elevated;
+            const bool ending = request.action == Action::end || elevated;
             const char* verb = ending ? "End" : "Suspend";
             if (request.thread) ImGui::Text("%s thread %lu?", verb, static_cast<unsigned long>(request.thread->tid));
             else if (!request.group_name.empty()) ImGui::Text("%s %s group (%zu processes)?", verb,
@@ -1623,6 +1613,7 @@ private:
                 ImGui::Text("%s %s (PID %lu)?", verb, app.name.c_str(), static_cast<unsigned long>(app.pid));
             } else ImGui::Text("%s %zu selected processes?", verb, request.apps.size());
             ImGui::TextDisabled(ending ? "Unsaved work may be lost." : "A suspended thread can hold locks and stall other work.");
+            if (elevated) ImGui::TextDisabled("Windows will ask for administrator approval.");
             ImGui::Spacing();
             if (ImGui::Button("Cancel", ImVec2(108, 0))) {
                 pending_.reset();
@@ -1712,7 +1703,7 @@ private:
             ImGui::Text("Sent  %s", value(latest.tx, "KiB/s").c_str());
             ImGui::EndTable();
         }
-        ImGui::TextDisabled("Disk and network use observed ETW records from up to five completed seconds.");
+        ImGui::TextDisabled("Disk rates use observed ETW records; process network uses driver counters.");
         if (ui_network_ && (ui_network_->trace.events_lost || ui_network_->trace.buffers_lost ||
                             ui_network_->trace.live_delivery_lost))
             ImGui::TextDisabled("This capture reported loss. Transfer rates may be partial.");
@@ -1868,6 +1859,34 @@ private:
         return std::max({end - 5., retained_from, first});
     }
 
+    void sample_driver_network(PerformanceSnapshot& snapshot) {
+        std::vector<DriverNetwork> current;
+        DWORD error{};
+        if (!read_network_snapshot(current, error)) {
+            network_counters_.clear();
+            return;
+        }
+        const auto now = Clock::now();
+        const double elapsed = network_sample_time_ == Clock::time_point{} ?
+            0. : std::chrono::duration<double>(now - network_sample_time_).count();
+        std::unordered_map<DWORD, DriverNetwork> next;
+        next.reserve(current.size());
+        for (const auto& entry : current) next.emplace(entry.pid, entry);
+        if (elapsed > 0.) {
+            for (auto& app : snapshot.apps) {
+                const auto found = next.find(app.pid);
+                const auto old = network_counters_.find(app.pid);
+                if (found == next.end() || old == network_counters_.end() ||
+                    found->second.incoming < old->second.incoming ||
+                    found->second.outgoing < old->second.outgoing) continue;
+                app.rx = static_cast<double>(found->second.incoming - old->second.incoming) / (1024. * elapsed);
+                app.tx = static_cast<double>(found->second.outgoing - old->second.outgoing) / (1024. * elapsed);
+            }
+        }
+        network_counters_ = std::move(next);
+        network_sample_time_ = now;
+    }
+
     static void sample_app_network(PerformanceSnapshot& snapshot, const Snapshot* source) {
         if (!snapshot.process_snapshot || !has_transfer_source(source)) return;
         // A busy trace can retain only part of its last second. Use the actual
@@ -1939,6 +1958,7 @@ private:
     }
 
     void sample_watches(PerformanceSnapshot& snapshot, std::vector<ProcessHistory>& histories, const Snapshot* source) {
+        static_cast<void>(source);
         const auto wanted = requested_.load();
         if (!wanted || wanted->empty()) { histories.clear(); return; }
         std::erase_if(histories, [&](const auto& history) {
@@ -1951,25 +1971,17 @@ private:
             const auto found = std::ranges::find(snapshot.apps, target.identity, &App::identity);
             track->visible = snapshot.process_snapshot && found != snapshot.apps.end();
             ProcessReadings readings;
-            WatchedRates rates;
             if (track->visible && target.group) {
-                std::unordered_map<DWORD, std::int64_t> members;
                 for (const auto& app : snapshot.apps) {
                     if (app.group_root != target.identity) continue;
                     add_readings(readings, app);
-                    if (app.first_observed) members.emplace(app.pid, app.first_observed);
                 }
-                rates = observed_rates(source, watch.start, [&](DWORD pid, std::int64_t raw) {
-                    const auto member = members.find(pid);
-                    return member != members.end() && raw >= member->second;
-                });
             } else if (track->visible) {
                 readings = *found;
-                rates = observed_rates(source, watch);
             }
             track->points.push_back({snapshot.samples.back().seconds,
-                readings.cpu, readings.memory, readings.io, rates.rx, rates.tx,
-                rates.disk_read, rates.disk_write});
+                readings.cpu, readings.memory, readings.io, readings.rx, readings.tx,
+                readings.disk_read, readings.disk_write});
             if (track->points.size() > history_limit) track->points.pop_front();
         }
         snapshot.watched = histories;
@@ -1994,7 +2006,7 @@ private:
         if (history.visible) {
             const auto rates = observed_rates(source, *request);
             history.points.push_back({snapshot.samples.back().seconds, app->cpu, app->memory, app->io,
-                rates.rx, rates.tx, rates.disk_read, rates.disk_write, rates.read_iops, rates.write_iops});
+                app->rx, app->tx, app->disk_read, app->disk_write, rates.read_iops, rates.write_iops});
             if (history.points.size() > history_limit) history.points.pop_front();
             sample_threads(snapshot, request->target.identity, threads, interval);
         }
@@ -2004,7 +2016,6 @@ private:
     void run(std::stop_token stop) noexcept {
         try {
             SystemCounters counters;
-            ProcessCounterFallback fallback;
             std::unordered_map<DWORD, Timing> prior;
             std::deque<Sample> samples;
             std::vector<ProcessHistory> histories;
@@ -2030,9 +2041,8 @@ private:
                 if (result->process_snapshot) {
                     identify_process_groups(result->apps);
                     sample_browser_roles(*result, prior, browser_roles);
-                    fallback.sample(*result);
+                    sample_driver_network(*result);
                 }
-                sample_app_network(*result, source.get());
                 sample_watches(*result, histories, source.get());
                 sample_detail(*result, detail, threads, interval, source.get());
                 snapshot_.store(std::move(result));
@@ -2047,6 +2057,8 @@ private:
     std::atomic<std::shared_ptr<const std::vector<WatchRequest>>> requested_;
     std::atomic<std::shared_ptr<const WatchRequest>> detail_request_;
     std::atomic<std::shared_ptr<const Snapshot>> network_source_;
+    std::unordered_map<DWORD, DriverNetwork> network_counters_;
+    Clock::time_point network_sample_time_{};
     std::shared_ptr<const Snapshot> ui_network_;
     std::shared_ptr<const PerformanceSnapshot> activity_snapshot_;
     std::vector<ProcessGroup> process_groups_;

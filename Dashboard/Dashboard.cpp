@@ -6,6 +6,7 @@
 #include "DriverDetails.hpp"
 #include "ExecutionActions.hpp"
 #include "PacketInspector.hpp"
+#include "ProcessActions.hpp"
 
 #include "Shared/Utf.hpp"
 
@@ -1491,6 +1492,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     unsigned check_watched{};
     int argument_count{};
     auto* arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
+    if (arguments && argument_count >= 2 && std::wstring_view(arguments[1]) == L"--end-process-admin") {
+        ProcessIdentity identity;
+        const auto parse = [](const wchar_t* value, auto& number) {
+            const auto digits = titan::utf8(value);
+            const auto end = digits.data() + digits.size();
+            const auto parsed = std::from_chars(digits.data(), end, number);
+            return parsed.ec == std::errc{} && parsed.ptr == end && number != 0;
+        };
+        const bool valid = argument_count == 4 && parse(arguments[2], identity.pid) && parse(arguments[3], identity.creation);
+        LocalFree(arguments);
+        if (!valid) return ERROR_INVALID_PARAMETER;
+        HANDLE token{};
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return static_cast<int>(GetLastError());
+        TOKEN_ELEVATION elevation{};
+        DWORD length{};
+        const auto read = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &length);
+        const auto token_error = read ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(token);
+        if (!read) return static_cast<int>(token_error);
+        if (!elevation.TokenIsElevated) return ERROR_ELEVATION_REQUIRED;
+        return static_cast<int>(end_process_error(end_process(identity)));
+    }
     if (arguments && argument_count == 4 && std::wstring_view(arguments[1]) == L"--stop-driver-service") {
         const std::wstring image(arguments[2]), service(arguments[3]);
         LocalFree(arguments);

@@ -11,6 +11,7 @@
 | READ | 16 bytes, version 1, argument 1–128 | 32-byte header then 592-byte records |
 | TIMING | 16 bytes, version 1, argument 0 | 40-byte record with QPC frequency, entry/ready timestamps and lifecycle buffer bytes |
 | MODULES | 16 bytes, version 1, maximum entry count 1–2048 | 32-byte header with an observation bracket and up to 2048 272-byte entries with numeric base, mapped size and length-delimited native path |
+| STOP_WORKLOAD | 16 bytes, version 1, argument 0. Available in fixture test builds only. | No output. Windows unload status for the fixed `TitanWorkload` test service. |
 
 All requests set the input size and zero the reserved field. The batch header size covers the header. Returned bytes are the header plus count times event size. Counts and byte lengths must agree before reading the records. The version negotiation, queue capacity, coverage mask, source status and loss counters come from QUERY.
 

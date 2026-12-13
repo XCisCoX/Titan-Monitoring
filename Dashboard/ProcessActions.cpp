@@ -1,39 +1,65 @@
 #include "Dashboard/ProcessActions.hpp"
+#include "Dashboard/DriverProcess.hpp"
+#include "Shared/TitanDriver.h"
 
 namespace titan::dashboard {
+namespace {
+using Status = EndProcessStatus;
+
+const DriverProcess* find_process(const std::vector<DriverProcess>& processes, DWORD pid) noexcept {
+    for (const auto& process : processes) {
+        if (process.pid == pid) return &process;
+    }
+    return nullptr;
+}
+}
+
 EndProcessResult end_process(ProcessIdentity identity) noexcept {
-    using Status = EndProcessStatus;
-    if (identity.pid <= 4 || !identity.creation || identity.pid == GetCurrentProcessId())
+    if (!identity.creation || identity.pid <= 4 || identity.pid == GetCurrentProcessId())
         return {Status::invalid_target};
 
-    const HANDLE handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                                      FALSE, identity.pid);
-    if (!handle) return {Status::windows_error, GetLastError()};
-    struct Close {
-        HANDLE handle;
-        ~Close() { CloseHandle(handle); }
-    } close{handle};
-
-    FILETIME creation{}, exit{}, kernel{}, user{};
-    if (!GetProcessTimes(handle, &creation, &exit, &kernel, &user)) return {Status::windows_error, GetLastError()};
-    const auto state = WaitForSingleObject(handle, 0);
-    if (state == WAIT_FAILED) return {Status::windows_error, GetLastError()};
-    if (filetime_ticks(creation) != identity.creation || state == WAIT_OBJECT_0)
-        return {Status::changed};
-
-    BOOL critical{};
-    if (!IsProcessCritical(handle, &critical)) return {Status::windows_error, GetLastError()};
-    PROCESS_PROTECTION_LEVEL_INFORMATION protection{};
-    if (!GetProcessInformation(handle, ProcessProtectionLevelInfo, &protection, sizeof(protection)))
-        return {Status::windows_error, GetLastError()};
-    if (critical || protection.ProtectionLevel != PROTECTION_LEVEL_NONE) return {Status::protected_process};
-
-    if (!TerminateProcess(handle, ERROR_PROCESS_ABORTED)) return {Status::windows_error, GetLastError()};
-    switch (WaitForSingleObject(handle, 0)) {
-    case WAIT_OBJECT_0: return {Status::ended};
-    case WAIT_TIMEOUT: return {Status::requested};
-    default: return {Status::windows_error, GetLastError()};
+    std::vector<DriverProcess> processes;
+    DWORD error{};
+    if (!read_process_snapshot(processes, error)) {
+        return {error == ERROR_ACCESS_DENIED ? Status::elevation_required : Status::windows_error, error};
     }
-}
+    const auto* target = find_process(processes, identity.pid);
+    if (target == nullptr || target->creation != identity.creation) {
+        return {Status::changed};
+    }
+
+    if (!driver_process_action(identity, TITAN_ACTION_TERMINATE, 0, error)) {
+        return {error == ERROR_ACCESS_DENIED ? Status::elevation_required : Status::windows_error, error};
+    }
+    return {Status::requested};
 }
 
+EndProcessResult UnprotectAndKill(int pid) noexcept {
+    if (pid <= 4 || static_cast<DWORD>(pid) == GetCurrentProcessId()) {
+        return {Status::invalid_target};
+    }
+
+    std::vector<DriverProcess> processes;
+    DWORD error{};
+    if (!read_process_snapshot(processes, error)) {
+        return {error == ERROR_ACCESS_DENIED ? Status::elevation_required : Status::windows_error, error};
+    }
+    const auto* target = find_process(processes, static_cast<DWORD>(pid));
+    if (target == nullptr) return {Status::changed};
+    return end_process({target->pid, target->creation});
+}
+
+DWORD end_process_error(EndProcessResult result) noexcept {
+    switch (result.status) {
+    case Status::ended:
+    case Status::requested: return ERROR_SUCCESS;
+    case Status::invalid_target: return ERROR_INVALID_PARAMETER;
+    case Status::changed: return ERROR_NOT_FOUND;
+    case Status::critical_process:
+    case Status::protected_process: return ERROR_ACCESS_DISABLED_BY_POLICY;
+    case Status::elevation_required: return ERROR_ELEVATION_REQUIRED;
+    case Status::windows_error: return result.error ? result.error : ERROR_GEN_FAILURE;
+    }
+    return ERROR_GEN_FAILURE;
+}
+}

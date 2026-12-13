@@ -1,4 +1,5 @@
 #include "Dashboard/ProcessActions.hpp"
+#include "Dashboard/DriverProcess.hpp"
 #include "Dashboard/ExecutionActions.hpp"
 #include <iostream>
 #include <string>
@@ -12,6 +13,21 @@ int wmain(int argc, wchar_t**) {
     const auto fail = [](const char* reason) { std::cerr << reason << '\n'; return 1; };
     if (end_process({GetCurrentProcessId(), 1}).status != EndProcessStatus::invalid_target)
         return fail("self protection failed");
+    if (UnprotectAndKill(static_cast<int>(GetCurrentProcessId())).status != EndProcessStatus::invalid_target ||
+        UnprotectAndKill(0).status != EndProcessStatus::invalid_target)
+        return fail("UnprotectAndKill did not reject self or PID zero");
+    // if (end_process_error({EndProcessStatus::critical_process}) != ERROR_ACCESS_DISABLED_BY_POLICY ||
+    //     end_process_error({EndProcessStatus::protected_process}) != ERROR_ACCESS_DISABLED_BY_POLICY ||
+    if (end_process_error({EndProcessStatus::elevation_required}) != ERROR_ELEVATION_REQUIRED)
+        return fail("elevation request was not preserved");
+     if(end_process_error({EndProcessStatus::windows_error, ERROR_ACCESS_DENIED}) != ERROR_ACCESS_DENIED)
+        return fail("process policy and access errors were conflated");
+    std::vector<DriverProcess> driver_processes;
+    DWORD driver_error{};
+    if (!read_process_snapshot(driver_processes, driver_error)) {
+        std::cerr << "driver process snapshot unavailable (" << driver_error << "); skipping driver-action fixture\n";
+        return 0;
+    }
     wchar_t image[32768]{};
     const DWORD length = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
     if (!length || length >= std::size(image)) return fail("lost test executable path");

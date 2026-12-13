@@ -15,6 +15,15 @@
 #define TITAN_PACKET_WAYS 8u
 #define TITAN_PACKET_SLOTS 128u
 #define TITAN_PACKET_INDICATION_LIMIT 8u
+#define TITAN_NETWORK_SLOTS 256u
+
+typedef struct TITAN_NETWORK_COUNTER {
+    volatile LONG64 Pid;
+    volatile LONG64 Incoming;
+    volatile LONG64 Outgoing;
+} TITAN_NETWORK_COUNTER;
+
+static TITAN_NETWORK_COUNTER TitanNetworkCounters[TITAN_NETWORK_SLOTS];
 
 typedef struct TITAN_PACKET_TUPLE {
     UINT16 LocalPort;
@@ -141,6 +150,130 @@ static BOOLEAN TitanPacketAddress(const FWPS_INCOMING_VALUES0 *Values, UINT16 In
         Address[3] = (UCHAR)field->uint32;
     }
     return TRUE;
+}
+
+static ULONG TitanNetworkBytes(_In_opt_ NET_BUFFER_LIST *List)
+{
+    ULONG bytes = 0;
+    while (List != NULL) {
+        NET_BUFFER *buffer = NET_BUFFER_LIST_FIRST_NB(List);
+        while (buffer != NULL) {
+            bytes += NET_BUFFER_DATA_LENGTH(buffer);
+            buffer = NET_BUFFER_NEXT_NB(buffer);
+        }
+        List = NET_BUFFER_LIST_NEXT_NBL(List);
+    }
+    return bytes;
+}
+
+static VOID TitanNetworkRemove(_In_ ULONG Pid)
+{
+    if (Pid == 0) {
+        return;
+    }
+    ULONG index = (Pid * 2654435761u) & (TITAN_NETWORK_SLOTS - 1u);
+    for (ULONG probe = 0; probe < 8; ++probe) {
+        TITAN_NETWORK_COUNTER *counter = &TitanNetworkCounters[index];
+        if (ReadNoFence64(&counter->Pid) == (LONG64)Pid) {
+            InterlockedExchange64(&counter->Pid, 0);
+            InterlockedExchange64(&counter->Incoming, 0);
+            InterlockedExchange64(&counter->Outgoing, 0);
+            return;
+        }
+        index = (index + 1u) & (TITAN_NETWORK_SLOTS - 1u);
+    }
+}
+
+static VOID TitanNetworkAdd(_In_ ULONG Pid, _In_ ULONG Bytes, _In_ BOOLEAN Inbound)
+{
+    if (Pid == 0 || Bytes == 0) {
+        return;
+    }
+    ULONG index = (Pid * 2654435761u) & (TITAN_NETWORK_SLOTS - 1u);
+    for (ULONG probe = 0; probe < 8; ++probe) {
+        TITAN_NETWORK_COUNTER *counter = &TitanNetworkCounters[index];
+        LONG64 current = ReadNoFence64(&counter->Pid);
+        if (current == (LONG64)Pid) {
+            break;
+        }
+        if (current == 0 && InterlockedCompareExchange64(&counter->Pid, (LONG64)Pid, 0) == 0) {
+            break;
+        }
+        index = (index + 1u) & (TITAN_NETWORK_SLOTS - 1u);
+    }
+    TITAN_NETWORK_COUNTER *counter = &TitanNetworkCounters[index];
+    if (ReadNoFence64(&counter->Pid) != (LONG64)Pid) {
+        return;
+    }
+    if (Inbound) {
+        InterlockedExchangeAdd64(&counter->Incoming, (LONG64)Bytes);
+    } else {
+        InterlockedExchangeAdd64(&counter->Outgoing, (LONG64)Bytes);
+    }
+}
+
+static VOID TitanNetworkIndication(_In_ const FWPS_INCOMING_VALUES0 *Values,
+                                  _In_ const FWPS_INCOMING_METADATA_VALUES0 *Metadata,
+                                  _In_opt_ NET_BUFFER_LIST *LayerData)
+{
+    if (LayerData == NULL || Values == NULL || Metadata == NULL ||
+        !FWPS_IS_METADATA_FIELD_PRESENT(Metadata, FWPS_METADATA_FIELD_PROCESS_ID)) {
+        return;
+    }
+    const TITAN_PACKET_LAYER *layout = NULL;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(TitanPacketLayers); ++i) {
+        if (Values->layerId == TitanPacketLayers[i].LayerId) {
+            layout = &TitanPacketLayers[i];
+            break;
+        }
+    }
+    if (layout == NULL || layout->Direction == MAXUSHORT) {
+        return;
+    }
+    const FWP_VALUE0 *direction = TitanPacketField(Values, layout->Direction, FWP_UINT32);
+    if (direction == NULL ||
+        (direction->uint32 != FWP_DIRECTION_INBOUND && direction->uint32 != FWP_DIRECTION_OUTBOUND)) {
+        return;
+    }
+    TitanNetworkAdd((ULONG)Metadata->processId, TitanNetworkBytes(LayerData),
+                    direction->uint32 == FWP_DIRECTION_INBOUND);
+}
+
+NTSTATUS TitanNetworkSnapshot(_Out_ TITAN_DRIVER_NETWORK_SNAPSHOT *Header,
+                             _In_ ULONG OutputSize, _Out_ ULONG_PTR *Written)
+{
+    if (OutputSize < sizeof(*Header)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    const ULONG capacity = (OutputSize - sizeof(*Header)) / sizeof(TITAN_DRIVER_NETWORK);
+    if (capacity == 0) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    TITAN_DRIVER_NETWORK *records = (TITAN_DRIVER_NETWORK *)(Header + 1);
+    ULONG count = 0;
+    for (ULONG index = 0; index < TITAN_NETWORK_SLOTS && count < capacity; ++index) {
+        const LONG64 pid = ReadNoFence64(&TitanNetworkCounters[index].Pid);
+        if (pid <= 0) {
+            continue;
+        }
+        records[count].pid = (UINT64)pid;
+        records[count].incoming = (UINT64)ReadNoFence64(&TitanNetworkCounters[index].Incoming);
+        records[count].outgoing = (UINT64)ReadNoFence64(&TitanNetworkCounters[index].Outgoing);
+        ++count;
+    }
+
+    LARGE_INTEGER frequency;
+    const LARGE_INTEGER now = KeQueryPerformanceCounter(&frequency);
+    RtlZeroMemory(Header, sizeof(*Header));
+    Header->version = TITAN_DRIVER_VERSION;
+    Header->size = sizeof(*Header);
+    Header->count = count;
+    Header->entry_size = sizeof(TITAN_DRIVER_NETWORK);
+    Header->qpc_frequency = (UINT64)frequency.QuadPart;
+    Header->qpc_now = (UINT64)now.QuadPart;
+    *Written = sizeof(*Header) + count * sizeof(TITAN_DRIVER_NETWORK);
+    return STATUS_SUCCESS;
 }
 
 static BOOLEAN TitanPacketTuple(const FWPS_INCOMING_VALUES0 *Values, const TITAN_PACKET_LAYER *Layout,
@@ -413,9 +546,12 @@ static VOID NTAPI TitanPacketClassify(const FWPS_INCOMING_VALUES0 *Values,
     if ((ClassifyOut->rights & FWPS_RIGHT_ACTION_WRITE) != 0) {
         ClassifyOut->actionType = FWP_ACTION_CONTINUE;
     }
-    UINT64 active = (UINT64)ReadAcquire64(&Packets.ActiveTarget);
-    if ((ULONG)active != 0 && Values != NULL && Metadata != NULL && ExAcquireRundownProtection(&Titan.Rundown)) {
-        TitanPacketInspect(Values, Metadata, LayerData, active);
+    if (Values != NULL && Metadata != NULL && ExAcquireRundownProtection(&Titan.Rundown)) {
+        const UINT64 active = (UINT64)ReadAcquire64(&Packets.ActiveTarget);
+        if ((ULONG)active != 0) {
+            TitanPacketInspect(Values, Metadata, LayerData, active);
+        }
+        TitanNetworkIndication(Values, Metadata, (NET_BUFFER_LIST *)LayerData);
         ExReleaseRundownProtection(&Titan.Rundown);
     }
 }
@@ -697,6 +833,7 @@ NTSTATUS TitanPacketDispatch(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Writ
 
 VOID TitanPacketProcessExit(PEPROCESS Process, HANDLE ProcessId)
 {
+    TitanNetworkRemove(HandleToULong(ProcessId));
     UINT64 active = (UINT64)ReadAcquire64(&Packets.ActiveTarget);
     if ((ULONG)active != 0 && (UINT64)(ULONG_PTR)ProcessId == (ULONG)active &&
         PsGetProcessCreateTimeQuadPart(Process) == ReadAcquire64(&Packets.TargetCreation)) {

@@ -186,6 +186,17 @@ DWORD absent(SC_HANDLE manager, const wchar_t* name) {
     return error == ERROR_SERVICE_DOES_NOT_EXIST ? ERROR_SUCCESS : error;
 }
 
+DWORD read_service_config(SC_HANDLE service, std::vector<BYTE>& config) {
+    DWORD needed{};
+    if (QueryServiceConfigW(service, nullptr, 0, &needed) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed < sizeof(QUERY_SERVICE_CONFIGW) || needed > 65536)
+        return ERROR_INVALID_DATA;
+    config.resize(needed);
+    if (!QueryServiceConfigW(service, reinterpret_cast<QUERY_SERVICE_CONFIGW*>(config.data()), needed, &needed))
+        return GetLastError();
+    return ERROR_SUCCESS;
+}
+
 DWORD wait_state(SC_HANDLE service, DWORD wanted) {
     const auto deadline = GetTickCount64() + 30'000;
     while (GetTickCount64() < deadline) {
@@ -281,7 +292,8 @@ DWORD check_store_package(const std::filesystem::path& folder) {
     if (!publish) return ERROR_PROC_NOT_FOUND;
     const auto inf = folder / L"TitanMonitor.inf";
     if (!publish(inf.c_str(), published, static_cast<DWORD>(std::size(published)), nullptr)) return GetLastError();
-    const std::wstring_view name(published);
+    const auto filename = std::filesystem::path(published).filename().native();
+    const std::wstring_view name(filename);
     if (name.size() <= 7 || !equal_path(name.substr(0, 3), L"oem") || !equal_path(name.substr(name.size() - 4), L".inf") ||
         !std::ranges::all_of(name.substr(3, name.size() - 7), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; }))
         return ERROR_INVALID_DATA;
@@ -297,13 +309,9 @@ DWORD find_driver_package(SC_HANDLE manager, const std::filesystem::path& source
     const auto repository = std::filesystem::path(system) / L"DriverStore" / L"FileRepository";
     Service driver{OpenServiceW(manager, driver_name, SERVICE_QUERY_CONFIG)};
     if (driver.handle) {
-        DWORD needed{};
-        if (QueryServiceConfigW(driver.handle, nullptr, 0, &needed) ||
-            GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed < sizeof(QUERY_SERVICE_CONFIGW) || needed > 65536)
-            return ERROR_INVALID_DATA;
-        std::vector<BYTE> bytes(needed);
-        auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(bytes.data());
-        if (!QueryServiceConfigW(driver.handle, config, needed, &needed)) return GetLastError();
+        std::vector<BYTE> bytes;
+        if (const auto error = read_service_config(driver.handle, bytes); error) return error;
+        const auto* config = reinterpret_cast<const QUERY_SERVICE_CONFIGW*>(bytes.data());
         if (config->dwServiceType != SERVICE_KERNEL_DRIVER || !config->lpBinaryPathName) return ERROR_INVALID_DATA;
         std::wstring path(config->lpBinaryPathName);
         constexpr std::wstring_view system_root = LR"(\SystemRoot\)";
@@ -342,12 +350,17 @@ DWORD find_driver_package(SC_HANDLE manager, const std::filesystem::path& source
     return scan_error ? static_cast<DWORD>(scan_error.value()) : ERROR_SUCCESS;
 }
 
-DWORD remove_driver(SC_HANDLE manager, const std::filesystem::path& source, bool& reboot) {
-    std::filesystem::path stored_inf;
-    if (const auto error = find_driver_package(manager, source, stored_inf); error || stored_inf.empty()) return error;
+DWORD remove_driver_package(SC_HANDLE manager, const std::filesystem::path& stored_inf, bool& reboot) {
+    if (stored_inf.empty()) return ERROR_SUCCESS;
     if (const auto error = stop_service(manager, driver_name, false); error) return error;
     if (const auto error = driver_package("DiUninstallDriverW", stored_inf.c_str(), reboot); error) return error;
     return reboot ? ERROR_SUCCESS : stop_service(manager, driver_name, true);
+}
+
+DWORD remove_driver(SC_HANDLE manager, const std::filesystem::path& source, bool& reboot) {
+    std::filesystem::path stored_inf;
+    if (const auto error = find_driver_package(manager, source, stored_inf); error) return error;
+    return remove_driver_package(manager, stored_inf, reboot);
 }
 
 DWORD install(const std::filesystem::path& root) {
@@ -417,6 +430,65 @@ DWORD uninstall(const std::filesystem::path& root) {
         return report("Remove TitanService registration", error);
     return reboot ? ERROR_SUCCESS_REBOOT_REQUIRED : ERROR_SUCCESS;
 }
+
+DWORD prepare_upgrade(const std::filesystem::path& root, const std::filesystem::path& incoming) {
+    if (const auto error = verify(incoming); error) return error;
+    Service manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!manager.handle) return report("Open Service Control Manager", GetLastError());
+
+    std::filesystem::path stored_inf;
+    if (const auto error = find_driver_package(manager.handle, root / L"Driver", stored_inf); error) {
+        if (error == ERROR_SERVICE_MARKED_FOR_DELETE) return ERROR_FAIL_REBOOT_REQUIRED;
+        return report("Locate the existing TITAN driver package", error);
+    }
+    bool collector_running{};
+    {
+        Service collector{OpenServiceW(manager.handle, collector_name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)};
+        if (collector.handle) {
+            std::vector<BYTE> bytes;
+            if (const auto error = read_service_config(collector.handle, bytes); error)
+                return report("Verify the existing TitanService registration", error);
+            const auto* config = reinterpret_cast<const QUERY_SERVICE_CONFIGW*>(bytes.data());
+            const auto executable = L"\"" + (root / L"bin" / L"TitanService.exe").wstring() + L"\"";
+            if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS || !config->lpBinaryPathName ||
+                !equal_path(config->lpBinaryPathName, executable))
+                return report("Verify the existing TitanService executable path", ERROR_INVALID_DATA);
+            SERVICE_STATUS status{};
+            if (!QueryServiceStatus(collector.handle, &status)) return report("Query TitanService", GetLastError());
+            collector_running = status.dwCurrentState == SERVICE_RUNNING;
+        } else {
+            const auto error = GetLastError();
+            if (error == ERROR_SERVICE_MARKED_FOR_DELETE) return ERROR_FAIL_REBOOT_REQUIRED;
+            if (error != ERROR_SERVICE_DOES_NOT_EXIST) return report("Open TitanService", error);
+        }
+    }
+
+    if (const auto error = stop_service(manager.handle, collector_name, false); error)
+        return report("Stop TitanService before replacing the driver", error);
+    bool reboot{};
+    if (const auto error = remove_driver_package(manager.handle, stored_inf, reboot); error) {
+        if (error == ERROR_SERVICE_MARKED_FOR_DELETE) return ERROR_FAIL_REBOOT_REQUIRED;
+        if (collector_running) {
+            if (const auto restart = start_service(manager.handle, collector_name); restart)
+                report("Restart the existing TitanService", restart);
+        }
+        return report("Remove the existing TITAN driver package before installing the replacement", error);
+    }
+    if (reboot) return ERROR_FAIL_REBOOT_REQUIRED;
+    if (const auto error = stop_service(manager.handle, collector_name, true); error) {
+        if (error == ERROR_SERVICE_MARKED_FOR_DELETE) return ERROR_FAIL_REBOOT_REQUIRED;
+        return report("Remove the existing TitanService registration", error);
+    }
+    // A caller can still hold an SCM handle even after DeleteService succeeds.
+    for (const auto name : {driver_name, collector_name}) {
+        if (const auto error = absent(manager.handle, name); error) {
+            if (error == ERROR_SERVICE_MARKED_FOR_DELETE || error == ERROR_SERVICE_EXISTS)
+                return ERROR_FAIL_REBOOT_REQUIRED;
+            return report("Confirm old TITAN service registrations were removed", error);
+        }
+    }
+    return ERROR_SUCCESS;
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -430,6 +502,8 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 4) {
             if (command == L"test-trust-status" || command == L"trust-test")
                 return test_trust(path, argv[3], command == L"trust-test");
+            if (command == L"prepare-upgrade")
+                return prepare_upgrade(path, std::filesystem::absolute(argv[3]));
             return ERROR_INVALID_PARAMETER;
         }
         if (command == L"verify") return verify(path);

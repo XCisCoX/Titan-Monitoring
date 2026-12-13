@@ -83,5 +83,14 @@ VOID TitanPacketDeleteDevice(VOID);
 BOOLEAN TitanIsPacketDevice(PDEVICE_OBJECT Device);
 NTSTATUS TitanPacketDispatch(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
 VOID TitanPacketProcessExit(PEPROCESS Process, HANDLE ProcessId);
+NTSTATUS TitanProtectionInitialize(PDRIVER_OBJECT Driver);
+VOID TitanProtectionDelete(VOID);
+BOOLEAN TitanIsProtectionDevice(PDEVICE_OBJECT Device);
+NTSTATUS TitanProtectionDispatch(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
+NTSTATUS TitanUnprotectProcess(ULONG ProcessId);
+NTSTATUS TitanTerminateProcess(ULONG ProcessId);
+NTSTATUS TitanProcessControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
+NTSTATUS TitanNetworkSnapshot(TITAN_DRIVER_NETWORK_SNAPSHOT *Header, ULONG OutputSize, ULONG_PTR *Written);
+VOID TitanProcessInitialize(VOID);
 
 #endif

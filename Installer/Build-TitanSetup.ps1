@@ -33,6 +33,7 @@ function Escape-Nsis([string] $value) {
 
 $install = [Collections.Generic.List[string]]::new()
 $remove = [Collections.Generic.List[string]]::new()
+$check = [Collections.Generic.List[string]]::new()
 $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($subdir in @('bin', 'Documentation', 'licenses', 'include', 'Installer', 'Benchmarks', 'Validation')) {
     $payload = Join-Path $stage $subdir
@@ -41,6 +42,7 @@ foreach ($subdir in @('bin', 'Documentation', 'licenses', 'include', 'Installer'
         $relative = $item.FullName.Substring($stage.Length + 1)
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Payload is a reparse point: $relative" }
         $folder = Split-Path $relative -Parent
+        $check.Add(('  !insertmacro CheckDestination "$INSTDIR\{0}" 0' -f (Escape-Nsis $relative)))
         $install.Add(('  SetOutPath "$INSTDIR\{0}"' -f (Escape-Nsis $folder)))
         $install.Add(('  File "{0}"' -f (Escape-Nsis $item.FullName)))
         $install.Add('  IfErrors copy_failed')
@@ -54,7 +56,10 @@ foreach ($subdir in @('bin', 'Documentation', 'licenses', 'include', 'Installer'
 foreach ($folder in ($directories | Sort-Object Length -Descending)) {
     $remove.Add(('  RMDir /REBOOTOK "$INSTDIR\{0}"' -f (Escape-Nsis $folder)))
 }
-$definitions = @()
+$checkDirectories = foreach ($folder in ($directories | Sort-Object Length)) {
+    '  !insertmacro CheckDestination "$INSTDIR\{0}" 0x10' -f (Escape-Nsis $folder)
+}
+$definitions = @('!define TITAN_SETUP_HELPER "{0}"' -f (Escape-Nsis (Join-Path $stage 'bin\TitanDriverSetup.exe')))
 if ($TestCertificate -and -not $DriverPackage) { throw 'A test certificate requires an embedded driver package.' }
 if ($WorkloadDriver -and -not $TestCertificate) { throw 'The workload fixture requires the test-signed installer edition.' }
 if ($DriverPackage) {
@@ -101,7 +106,8 @@ $parent = Split-Path $output -Parent
 New-Item -ItemType Directory -Force -Path $parent | Out-Null
 $include = Join-Path $parent ("TitanPayload-{0}.nsh" -f [Guid]::NewGuid().ToString('N'))
 try {
-    @($definitions; '!macro InstallPayload'; $install; '!macroend'; '!macro RemovePayload'; $remove; '!macroend') |
+    @($definitions; '!macro CheckPayload'; $checkDirectories; $check; '!macroend';
+        '!macro InstallPayload'; $install; '!macroend'; '!macro RemovePayload'; $remove; '!macroend') |
         Set-Content -LiteralPath $include -Encoding utf8
     & $compiler "/DOUTPUT=$output" "/DPAYLOAD=$include" (Join-Path $PSScriptRoot 'TitanSetup.nsi')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $output -PathType Leaf)) {

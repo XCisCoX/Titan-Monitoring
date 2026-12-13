@@ -30,6 +30,20 @@ typedef int32_t TITAN_INT32;
 #define TITAN_IOCTL_READ TITAN_DRIVER_CTL(0x802u)
 #define TITAN_IOCTL_TIMING TITAN_DRIVER_CTL(0x803u)
 #define TITAN_IOCTL_MODULES TITAN_DRIVER_CTL(0x804u)
+/* Available only in builds with TITAN_ENABLE_WORKLOAD_STOP. */
+#define TITAN_IOCTL_STOP_WORKLOAD TITAN_DRIVER_CTL(0x805u)
+/* Clears PPL protection for one PID. Admin-only control device. */
+#define TITAN_IOCTL_UNPROTECT_PROCESS TITAN_DRIVER_CTL(0x806u)
+/* Clears PPL protection, then calls ZwTerminateProcess on the same PID. */
+#define TITAN_IOCTL_TERMINATE_PROCESS TITAN_DRIVER_CTL(0x807u)
+#define TITAN_IOCTL_PROCESS_SNAPSHOT TITAN_DRIVER_CTL(0x808u)
+#define TITAN_IOCTL_THREAD_SNAPSHOT TITAN_DRIVER_CTL(0x809u)
+#define TITAN_IOCTL_PROCESS_ACTION TITAN_DRIVER_CTL(0x80Au)
+#define TITAN_IOCTL_NETWORK_SNAPSHOT TITAN_DRIVER_CTL(0x80Bu)
+
+#define TITAN_DRIVER_PROCESS_LIMIT 1024u
+#define TITAN_DRIVER_THREAD_LIMIT 16384u
+#define TITAN_DRIVER_PATH_CHARS 520u
 
 enum {
     TITAN_MASK_PROCESS = 1u << 0u,
@@ -137,6 +151,97 @@ typedef struct TITAN_DRIVER_EVENT {
     TITAN_UINT16 name[TITAN_DRIVER_NAME_CHARS];
 } TITAN_DRIVER_EVENT;
 
+typedef struct TITAN_DRIVER_PROCESS {
+    TITAN_UINT64 pid;
+    TITAN_UINT64 parent_pid;
+    TITAN_UINT64 creation;
+    TITAN_UINT64 kernel_time;
+    TITAN_UINT64 user_time;
+    TITAN_UINT64 read_bytes;
+    TITAN_UINT64 write_bytes;
+    TITAN_UINT64 other_bytes;
+    TITAN_UINT64 working_set;
+    TITAN_UINT64 private_bytes;
+    TITAN_UINT64 virtual_bytes;
+    TITAN_UINT32 thread_count;
+    TITAN_UINT32 handle_count;
+    TITAN_UINT32 session_id;
+    TITAN_UINT32 protection;
+    TITAN_UINT32 flags;
+    TITAN_UINT32 name_chars;
+    TITAN_UINT32 path_chars;
+    TITAN_UINT16 name[TITAN_DRIVER_NAME_CHARS];
+    TITAN_UINT16 path[TITAN_DRIVER_PATH_CHARS];
+} TITAN_DRIVER_PROCESS;
+
+enum {
+    TITAN_PROCESS_FLAG_PROTECTED = 1u << 0u,
+    TITAN_PROCESS_FLAG_PPL = 1u << 1u
+};
+
+typedef struct TITAN_DRIVER_PROCESS_SNAPSHOT {
+    TITAN_UINT32 version;
+    TITAN_UINT32 size;
+    TITAN_UINT32 count;
+    TITAN_UINT32 entry_size;
+    TITAN_UINT64 qpc_frequency;
+    TITAN_UINT64 qpc_now;
+} TITAN_DRIVER_PROCESS_SNAPSHOT;
+
+typedef struct TITAN_DRIVER_THREAD {
+    TITAN_UINT64 pid;
+    TITAN_UINT64 tid;
+    TITAN_UINT64 creation;
+    TITAN_UINT64 kernel_time;
+    TITAN_UINT64 user_time;
+    TITAN_UINT32 state;
+    TITAN_UINT32 wait_reason;
+    TITAN_INT32 priority;
+    TITAN_INT32 base_priority;
+    TITAN_UINT32 context_switches;
+    TITAN_UINT32 reserved;
+} TITAN_DRIVER_THREAD;
+
+typedef struct TITAN_DRIVER_THREAD_SNAPSHOT {
+    TITAN_UINT32 version;
+    TITAN_UINT32 size;
+    TITAN_UINT32 count;
+    TITAN_UINT32 entry_size;
+    TITAN_UINT64 qpc_frequency;
+    TITAN_UINT64 qpc_now;
+} TITAN_DRIVER_THREAD_SNAPSHOT;
+
+typedef struct TITAN_DRIVER_ACTION {
+    TITAN_UINT32 version;
+    TITAN_UINT32 size;
+    TITAN_UINT32 pid;
+    TITAN_UINT32 tid;
+    TITAN_UINT32 action;
+    TITAN_UINT32 reserved;
+    TITAN_UINT64 creation;
+} TITAN_DRIVER_ACTION;
+
+enum {
+    TITAN_ACTION_TERMINATE = 1,
+    TITAN_ACTION_SUSPEND,
+    TITAN_ACTION_RESUME
+};
+
+typedef struct TITAN_DRIVER_NETWORK {
+    TITAN_UINT64 pid;
+    TITAN_UINT64 incoming;
+    TITAN_UINT64 outgoing;
+} TITAN_DRIVER_NETWORK;
+
+typedef struct TITAN_DRIVER_NETWORK_SNAPSHOT {
+    TITAN_UINT32 version;
+    TITAN_UINT32 size;
+    TITAN_UINT32 count;
+    TITAN_UINT32 entry_size;
+    TITAN_UINT64 qpc_frequency;
+    TITAN_UINT64 qpc_now;
+} TITAN_DRIVER_NETWORK_SNAPSHOT;
+
 #if defined(__cplusplus)
 #define TITAN_DRIVER_ASSERT static_assert
 #else
@@ -150,6 +255,15 @@ TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_MODULES) == 32, "TITAN module snapshot h
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_MODULE) == 272, "TITAN module snapshot entry ABI");
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_EVENT) == 592, "TITAN event ABI");
 TITAN_DRIVER_ASSERT(offsetof(TITAN_DRIVER_EVENT, name) == 80, "TITAN name ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_PROCESS) == 1672, "TITAN process ABI");
+TITAN_DRIVER_ASSERT(offsetof(TITAN_DRIVER_PROCESS, name) == 116, "TITAN process name ABI");
+TITAN_DRIVER_ASSERT(offsetof(TITAN_DRIVER_PROCESS, path) == 628, "TITAN process path ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_PROCESS_SNAPSHOT) == 32, "TITAN process snapshot ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_THREAD) == 64, "TITAN thread ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_THREAD_SNAPSHOT) == 32, "TITAN thread snapshot ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_ACTION) == 32, "TITAN action ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_NETWORK) == 24, "TITAN network ABI");
+TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_NETWORK_SNAPSHOT) == 32, "TITAN network snapshot ABI");
 
 #undef TITAN_DRIVER_ASSERT
 #endif

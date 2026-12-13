@@ -28,6 +28,7 @@
   <PropertyGroup>
     <TargetName>TitanMonitor</TargetName>
     <OutDir>$(MSBuildProjectDirectory)\..\build\driver\$(Platform)\$(Configuration)\</OutDir>
+    <OutDir Condition="'$(EnableTitanWorkloadStop)'=='true'">$(MSBuildProjectDirectory)\..\build\driver-workload-stop\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(OutDir)obj\</IntDir>
     <SignMode>Off</SignMode>
   </PropertyGroup>
@@ -36,6 +37,7 @@
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
+      <PreprocessorDefinitions Condition="'$(EnableTitanWorkloadStop)'=='true'">TITAN_ENABLE_WORKLOAD_STOP;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\Core;$(MSBuildProjectDirectory)\..\Shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
@@ -47,6 +49,8 @@
     <ClCompile Include="Callbacks\Callbacks.c" />
     <ClCompile Include="Core\TitanMonitor.c" />
     <ClCompile Include="Core\TitanPacket.c" />
+    <ClCompile Include="Core\TitanProtection.c" />
+    <ClCompile Include="Core\TitanProcess.c" />
     <ClCompile Include="EventBuffers\Buffers.c" />
     <ClInclude Include="Core\TitanInternal.h" />
     <ClInclude Include="..\Shared\TitanDriver.h" />

@@ -15,7 +15,7 @@ After restarting the VM, run `TITAN-Setup-x64-TestSigned.exe` and approve the ce
 
 After Setup, launch **TITAN Kernel Observatory** from the Start menu. The dashboard runs with your normal Windows permissions and reads system and driver telemetry from the installed service.
 
-The `TITAN-Setup-x64-TestSigned-WFP.exe` variant embeds the WFP-capable driver and matching service. Deploy it in a dedicated test-signed Windows VM. Use the existing TITAN uninstaller first if the VM already has TITAN installed. Open **Live packets** for a process and start a new TCP or UDP connection after choosing **Start WFP capture**. The build's `TitanWfpLiveSmoke.exe` runs a controlled local TCP/UDP workload and verifies that the installed WFP path delivered its bytes.
+The `TITAN-Setup-x64-TestSigned-WFP.exe` variant embeds the WFP-capable driver and matching service. Deploy it in a dedicated test-signed Windows VM. Open **Live packets** for a process and start a new TCP or UDP connection after choosing **Start WFP capture**. The build's `TitanWfpLiveSmoke.exe` runs a controlled local TCP/UDP workload and verifies that the installed WFP path delivered its bytes.
 
 Silent test deployment requires `/S /TRUSTTESTCERT` to enroll a missing certificate. An existing certificate in both stores needs no enrollment. Uninstall leaves the certificate in place, so remove it separately when retiring the VM or restoring the machine's trust policy.
 
@@ -25,7 +25,9 @@ Silent test deployment requires `/S /TRUSTTESTCERT` to enroll a missing certific
 
 Windows stages the primitive driver and checks the package against driver-signing policy. Setup registers the LocalSystem collector as an automatic service with a dependency on TitanMonitor. Setup starts both unless Windows requests a restart. In that case the dependency starts with the collector at the next boot. A partial failure rolls back the service and driver where possible. If Windows cannot finish rollback, Setup retains the uninstaller for recovery.
 
-Use **Installed apps** or the installed `Uninstall.exe` to remove both components. Uninstall stops the collector before the driver and leaves existing recordings in the Windows logging directory. Uninstall a previous version before installing again.
+Close the dashboard and other TITAN tools before running Setup over an existing installation. Setup verifies the incoming package, stops TitanService, removes the registered TitanMonitor package from the Driver Store, and installs the supplied package. This applies when reinstalling the same version as well as when upgrading or changing editions. Recordings and user-created files are preserved. If Windows must restart to finish removing the previous package, restart and run the same installer again. If replacement is interrupted after removal, run Setup again to finish installing the new package.
+
+Use **Installed apps** or the installed `Uninstall.exe` to remove both components. Uninstall stops the collector before the driver and leaves existing recordings in the Windows logging directory.
 
 If an older uninstaller reports `Remove the TITAN driver package failed (0x490)`, use `TITAN-Uninstall-Repair-x64.exe`. It asks before updating the installed removal helper and opens the existing uninstaller. The updated helper identifies the installed driver through its registered Driver Store path and package metadata.
 
@@ -34,7 +36,7 @@ $setup = Start-Process .\TITAN-Setup-x64.exe -ArgumentList '/S /DRIVERPACKAGE="C
 $setup.ExitCode
 ```
 
-Exit code 0 indicates completion. Code 3010 indicates a successful install or removal that requires a restart. Code 1604 indicates a failed install requiring rollback recovery. Other nonzero codes indicate failure or cancellation.
+Exit code 0 indicates completion. Code 3010 indicates a successful install or removal that requires a restart. Code 3017 means replacement paused while Windows finishes removing the old package. Restart and run Setup again. Code 1604 indicates a failed install requiring rollback recovery. Other nonzero codes indicate failure or cancellation.
 
 ## Build the embedded-driver edition
 

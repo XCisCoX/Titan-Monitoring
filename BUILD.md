@@ -1,5 +1,38 @@
 # Build and run
 
+## Full test-signed build
+
+Run the root script from PowerShell on x64 Windows:
+
+```powershell
+.\Build-Full.ps1 -CleanUnused
+```
+
+The script builds the dashboard, service, CLI, collector, benchmarks and validation tools; runs CTest;
+builds the monitor and workload drivers; creates a test certificate in `CurrentUser\My`; signs the
+drivers, catalog and installer; and packages the embedded-driver installer. It uses the existing
+installer helpers. No installation or boot-policy changes run as part of the build.
+
+Results are under `build-full/releases/<run-id>/`, with paths, certificate thumbprint and installer
+SHA-256 recorded in `build-full/latest.json`. The certificate's private key remains nonexportable
+in the current user's certificate store. Repeated builds create separate test certificates.
+
+Toolchain selection is automatic: Visual Studio 2022/MSBuild with the x64 WDK when available, or
+MinGW/Ninja for user mode and the workspace's portable MSVC/SDK/WDK under `build/wfp-toolchain`
+for the drivers. Use `-Toolchain VisualStudio` or `-Toolchain Portable` to select explicitly.
+Both paths require CMake, CTest, Git, NSIS, SignTool, Inf2Cat and the Windows PKI module.
+`-MSBuild`, `-MakeNsis`, `-SignTool`, `-Inf2Cat` and `-PortableToolchain` accept explicit paths.
+The script also discovers signing and NSIS tools already present under `build`.
+
+`-CleanUnused` runs only after a successful installer build. It removes earlier successful runs
+created by this script and recognized legacy CMake caches/package stages. It checks paths and
+tracked files, rejects reparse points, and preserves directories containing recordings or private
+key files. The unchanged bundled replay fixture is eligible for cleanup. Toolchains, legacy
+signing directories, and unrecognized scratch folders remain in place. Omit the switch to keep
+all old builds; use `-WhatIf` to preview the operation without building or deleting anything.
+Driver deployment and live validation still need a separate test Windows VM as described in
+[TITAN Windows Setup](Installer/README.md).
+
 ## User mode
 
 The supported build configuration targets x64 Windows 10 and 11. Use a recent C++23 compiler, CMake 3.25 or newer and either Visual Studio 2022 or Ninja. The default build downloads hash-pinned sources for Dear ImGui, ImPlot and Zstandard. System SQLite is loaded from `System32`.
@@ -26,6 +59,8 @@ In **Process activity**, turn on **Watch** for up to 12 processes and choose **S
 **Process activity** reports CPU, resident memory, combined read/write I/O and network throughput. Hover over a **Network** cell to see the receive and send rates. **End process** confirms the process creation time and uses the dashboard user's Windows termination permissions. **Network activity** groups observed TCP/UDP transfers by application and endpoint. Hover over the application for the executable path when Windows supplies one. **Drivers** shows observed kernel images and their share of delivered CPU samples, with attributed DPC/ISR time for traces that capture those events. **Trace** opens an overview of related timelines and event counts. **Detailed trace** opens the execution tracks, event stream and connection controls. The light theme is the default.
 
 **Group subprocesses** shows a summary for each related set of running processes. Click the chevron to see each PID and its readings. Click the group name or checkbox to select all current members, including collapsed or filtered children. Right-click the group for **Watch group** or **End group**. Group watches show one combined series and include new members while the root is running. Ending a group asks for confirmation before sending end requests to the listed processes.
+
+For a single process, **End as administrator** requests Windows elevation after confirmation. TITAN rechecks the PID and creation time before sending the end request. The result distinguishes process protection and critical status from access denied. [Windows process access rights](https://learn.microsoft.com/en-us/windows/win32/procthread/process-security-and-access-rights)
 
 Chromium browsers can show roles such as **Utility: Network Service** and **GPU Process**. Click a process row to select it and double-click to open its details. Choose **Network** to see endpoints and traffic rates for that process instance. Use the row checkboxes, Ctrl-click, Shift-click or **Select visible processes** to build a batch. Right-click a process row for **Watch**, **Network**, **Live packets**, and process actions. Use **Actions** to end, suspend or resume selected processes. Right-click a thread to suspend or resume it. Click sortable column headers to change the order.
 

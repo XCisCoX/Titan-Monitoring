@@ -29,6 +29,9 @@ Var DriverInput
 !endif
 Var Result
 Var Details
+Var Stage
+Var Upgrade
+Var PayloadStarted
 
 !insertmacro MUI_PAGE_WELCOME
 !ifndef TITAN_EMBED_DRIVER
@@ -121,14 +124,74 @@ FunctionEnd
   RMDir "$INSTDIR"
 !macroend
 
-Section "TITAN Kernel Observatory" TitanApplication
-  SectionIn RO
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i .r0'
-  ${If} $0 != -1
-    MessageBox MB_ICONSTOP "TITAN's install directory already exists. Uninstall the previous installation first." /SD IDOK
-    SetErrorLevel 1638
+!macro AcquireMaintenance
+  System::Call 'kernel32::CreateMutexW(p0, i0, w "Global\TITANSetupMaintenance") p.r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+  ${OrIf} $1 == 183
+    MessageBox MB_ICONSTOP "Another TITAN setup or uninstall is running." /SD IDOK
+    SetErrorLevel 1618
     Abort
   ${EndIf}
+!macroend
+
+!macro CheckDestination Path Kind
+  System::Call 'kernel32::GetFileAttributesW(w "${Path}") i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    ${If} $1 != 2
+    ${AndIf} $1 != 3
+      Goto unsafe_destination
+    ${EndIf}
+  ${Else}
+    IntOp $0 $0 & 0x410
+    IntCmp $0 ${Kind} +1 unsafe_destination unsafe_destination
+  ${EndIf}
+!macroend
+
+!macro CopyDriverFile Source Destination FileName
+  System::Call 'kernel32::CopyFileW(w "${Source}\${FileName}", w "${Destination}\${FileName}", i0) i.r0'
+  StrCmp $0 0 copy_failed
+!macroend
+
+Function RemoveStage
+  SetOutPath "$PROGRAMFILES64"
+  Delete "$Stage\Driver\TitanMonitor.inf"
+  Delete "$Stage\Driver\TitanMonitor.sys"
+  Delete "$Stage\Driver\TitanMonitor.cat"
+!ifdef TITAN_TEST_CERT
+  Delete "$Stage\Driver\TitanDriverTest.cer"
+!endif
+  RMDir "$Stage\Driver"
+  Delete "$Stage\TitanDriverSetup.exe"
+  RMDir "$Stage"
+  StrCpy $Stage ""
+FunctionEnd
+
+Section "TITAN Kernel Observatory" TitanApplication
+  SectionIn RO
+  !insertmacro AcquireMaintenance
+  ReadRegStr $0 HKLM "${PRODUCT_KEY}" "InstallLocation"
+  ${If} $0 == $INSTDIR
+    StrCpy $Upgrade "1"
+  ${Else}
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+    ${If} $0 != -1
+      Goto unsafe_destination
+    ${EndIf}
+  ${EndIf}
+  !insertmacro CheckDestination "$INSTDIR" 0x10
+  !insertmacro CheckDestination "$INSTDIR\Driver" 0x10
+  !insertmacro CheckDestination "$INSTDIR\Driver\TitanMonitor.inf" 0
+  !insertmacro CheckDestination "$INSTDIR\Driver\TitanMonitor.sys" 0
+  !insertmacro CheckDestination "$INSTDIR\Driver\TitanMonitor.cat" 0
+  !insertmacro CheckDestination "$INSTDIR\Driver\TitanDriverTest.cer" 0
+  !insertmacro CheckDestination "$INSTDIR\Uninstall.exe" 0
+!ifdef TITAN_WORKLOAD_DRIVER
+  !insertmacro CheckDestination "$INSTDIR\Validation" 0x10
+  !insertmacro CheckDestination "$INSTDIR\Validation\TitanWorkload.sys" 0
+!endif
+  !insertmacro CheckPayload
 
 !ifndef TITAN_EMBED_DRIVER
   IfFileExists "$DriverSource\TitanMonitor.inf" 0 source_missing
@@ -136,10 +199,19 @@ Section "TITAN Kernel Observatory" TitanApplication
   IfFileExists "$DriverSource\TitanMonitor.cat" 0 source_missing
 !endif
 
+  ; Stage and verify the replacement in Program Files before stopping anything.
   ClearErrors
-  !insertmacro InstallPayload
+  GetTempFileName $0 "$PROGRAMFILES64"
   IfErrors copy_failed
-  SetOutPath "$INSTDIR\Driver"
+  Delete "$0"
+  System::Call 'kernel32::CreateDirectoryW(w r0, p0) i.r1'
+  StrCmp $1 0 copy_failed
+  StrCpy $Stage $0
+  SetOutPath "$Stage"
+  ClearErrors
+  File /oname=TitanDriverSetup.exe "${TITAN_SETUP_HELPER}"
+  IfErrors copy_failed
+  SetOutPath "$Stage\Driver"
   ClearErrors
 !ifdef TITAN_EMBED_DRIVER
   File "${TITAN_EMBED_DRIVER}\TitanMonitor.inf"
@@ -149,20 +221,15 @@ Section "TITAN Kernel Observatory" TitanApplication
   File /oname=TitanDriverTest.cer "${TITAN_TEST_CERT}"
 !endif
 !else
-  CopyFiles /SILENT /FILESONLY "$DriverSource\TitanMonitor.inf" "$INSTDIR\Driver"
-  IfErrors copy_failed
-  CopyFiles /SILENT /FILESONLY "$DriverSource\TitanMonitor.sys" "$INSTDIR\Driver"
-  IfErrors copy_failed
-  CopyFiles /SILENT /FILESONLY "$DriverSource\TitanMonitor.cat" "$INSTDIR\Driver"
+  !insertmacro CopyDriverFile "$DriverSource" "$Stage\Driver" "TitanMonitor.inf"
+  !insertmacro CopyDriverFile "$DriverSource" "$Stage\Driver" "TitanMonitor.sys"
+  !insertmacro CopyDriverFile "$DriverSource" "$Stage\Driver" "TitanMonitor.cat"
 !endif
   IfErrors copy_failed
-  SetOutPath "$INSTDIR"
-  ClearErrors
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
-  IfErrors copy_failed
+  SetOutPath "$PROGRAMFILES64"
 
 !ifdef TITAN_TEST_CERT
-  nsExec::ExecToStack '"$INSTDIR\bin\TitanDriverSetup.exe" test-trust-status "$INSTDIR" "${TITAN_TEST_CERT_SHA256}"'
+  nsExec::ExecToStack '"$Stage\TitanDriverSetup.exe" test-trust-status "$Stage" "${TITAN_TEST_CERT_SHA256}"'
   Pop $Result
   Pop $Details
   ${If} $Result == "5101"
@@ -178,7 +245,7 @@ trust_declined:
     MessageBox MB_ICONSTOP "Windows requires trust in the test certificate to install the driver. To authorize enrollment in silent mode, use /TRUSTTESTCERT." /SD IDOK
     Goto cleanup
 trust_enroll:
-    nsExec::ExecToStack '"$INSTDIR\bin\TitanDriverSetup.exe" trust-test "$INSTDIR" "${TITAN_TEST_CERT_SHA256}"'
+    nsExec::ExecToStack '"$Stage\TitanDriverSetup.exe" trust-test "$Stage" "${TITAN_TEST_CERT_SHA256}"'
     Pop $Result
     Pop $Details
   ${EndIf}
@@ -187,13 +254,58 @@ trust_enroll:
     MessageBox MB_ICONSTOP "TITAN test driver preflight failed.$\r$\n$Details" /SD IDOK
     Goto cleanup
   ${EndIf}
-  nsExec::ExecToStack '"$INSTDIR\bin\TitanDriverSetup.exe" install-test "$INSTDIR"'
+!endif
+
+  ${If} $Upgrade == "1"
+    DetailPrint "Replacing the existing TITAN driver package"
+    nsExec::ExecToStack '"$Stage\TitanDriverSetup.exe" prepare-upgrade "$INSTDIR" "$Stage\Driver"'
+    Pop $Result
+    Pop $Details
+    DetailPrint "$Details"
+    ${If} $Result == "3017"
+      MessageBox MB_ICONEXCLAMATION "Restart Windows to finish removing the previous TITAN driver, then run Setup again." /SD IDOK
+      Call RemoveStage
+      SetErrorLevel 3017
+      Abort
+    ${ElseIf} $Result != "0"
+      MessageBox MB_ICONSTOP "TITAN could not replace the previous driver. Close any applications using TITAN and retry.$\r$\n$Details" /SD IDOK
+      Goto cleanup
+    ${EndIf}
+  ${Else}
+    nsExec::ExecToStack '"$Stage\TitanDriverSetup.exe" verify "$Stage\Driver"'
+    Pop $Result
+    Pop $Details
+    ${If} $Result != "0"
+      DetailPrint "$Details"
+      MessageBox MB_ICONSTOP "TITAN driver preflight failed.$\r$\n$Details" /SD IDOK
+      Goto cleanup
+    ${EndIf}
+  ${EndIf}
+
+  StrCpy $PayloadStarted "1"
+  ClearErrors
+  !insertmacro InstallPayload
+  IfErrors copy_failed
+  SetOutPath "$INSTDIR\Driver"
+  !insertmacro CopyDriverFile "$Stage\Driver" "$INSTDIR\Driver" "TitanMonitor.inf"
+  !insertmacro CopyDriverFile "$Stage\Driver" "$INSTDIR\Driver" "TitanMonitor.sys"
+  !insertmacro CopyDriverFile "$Stage\Driver" "$INSTDIR\Driver" "TitanMonitor.cat"
+!ifdef TITAN_TEST_CERT
+  !insertmacro CopyDriverFile "$Stage\Driver" "$INSTDIR\Driver" "TitanDriverTest.cer"
+!endif
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors copy_failed
+!ifdef TITAN_TEST_CERT
+  nsExec::ExecToStack '"$Stage\TitanDriverSetup.exe" install-test "$INSTDIR"'
 !else
-  nsExec::ExecToStack '"$INSTDIR\bin\TitanDriverSetup.exe" install "$INSTDIR"'
+  nsExec::ExecToStack '"$Stage\TitanDriverSetup.exe" install "$INSTDIR"'
 !endif
   Pop $Result
   Pop $Details
   DetailPrint "$Details"
+  Call RemoveStage
   ${If} $Result == "0"
   ${OrIf} $Result == "3010"
   ${OrIf} $Result == "1604"
@@ -229,11 +341,21 @@ source_missing:
   Abort
 !endif
 
+unsafe_destination:
+  MessageBox MB_ICONSTOP "TITAN could not verify the installation destination." /SD IDOK
+  SetErrorLevel 1638
+  Abort
+
 copy_failed:
-  MessageBox MB_ICONSTOP "Could not copy the TITAN installation files." /SD IDOK
+  MessageBox MB_ICONSTOP "Could not copy the TITAN installation files. Close the TITAN dashboard and other TITAN tools, then run Setup again." /SD IDOK
 cleanup:
-  SetOutPath "$PROGRAMFILES64"
-  !insertmacro CleanupProduct
+  ${If} $Stage != ""
+    Call RemoveStage
+  ${EndIf}
+  ${If} $PayloadStarted == "1"
+  ${AndIf} $Upgrade != "1"
+    !insertmacro CleanupProduct
+  ${EndIf}
   SetErrorLevel 1603
   Abort
 SectionEnd
@@ -263,6 +385,7 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
+  !insertmacro AcquireMaintenance
   SetOutPath "$PROGRAMFILES64"
   nsExec::ExecToStack '"$INSTDIR\bin\TitanDriverSetup.exe" uninstall "$INSTDIR"'
   Pop $Result

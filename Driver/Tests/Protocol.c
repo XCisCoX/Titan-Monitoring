@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <stdio.h>
+#include <string.h>
 #include <wchar.h>
 #include "TitanDriver.h"
 
@@ -24,6 +25,9 @@ _Static_assert(sizeof(TITAN_DRIVER_TIMING) == 40, "Timing ABI");
 _Static_assert(TITAN_IOCTL_MODULES ==
                CTL_CODE(TITAN_DRIVER_DEVICE_TYPE, 0x804, METHOD_BUFFERED,
                         FILE_READ_DATA | FILE_WRITE_DATA), "Module snapshot CTL_CODE");
+_Static_assert(TITAN_IOCTL_STOP_WORKLOAD ==
+               CTL_CODE(TITAN_DRIVER_DEVICE_TYPE, 0x805, METHOD_BUFFERED,
+                        FILE_READ_DATA | FILE_WRITE_DATA), "Workload stop CTL_CODE");
 
 typedef struct BATCH_BUFFER {
     TITAN_DRIVER_BATCH header;
@@ -39,13 +43,14 @@ static BOOL Invoke(HANDLE device, DWORD code, TITAN_DRIVER_REQUEST *request,
 
 static BOOL FuzzRequestBoundaries(HANDLE device)
 {
-    DWORD commands[] = {TITAN_IOCTL_QUERY, TITAN_IOCTL_CONFIGURE, TITAN_IOCTL_READ};
+    const DWORD commands[] = {TITAN_IOCTL_QUERY, TITAN_IOCTL_CONFIGURE, TITAN_IOCTL_READ,
+                              TITAN_IOCTL_STOP_WORKLOAD};
     DWORD state = 0x6cb3f437u;
     for (unsigned i = 0; i < 4096; ++i) {
         state = state * 1664525u + 1013904223u;
         DWORD candidate = state ^ (state >> 16);
         DWORD length = candidate % 32;
-        DWORD code = commands[(candidate >> 8) % 3];
+        DWORD code = commands[(candidate >> 8) % ARRAYSIZE(commands)];
         DWORD written = 0;
         BYTE output[512];
         union {
@@ -140,14 +145,73 @@ static BOOL ObserveProcess(HANDLE device, ULONGLONG frequency)
     }
 }
 
+static BOOL FindWorkload(HANDLE device, BOOL *loaded)
+{
+    const DWORD capacity = sizeof(TITAN_DRIVER_MODULES) +
+                           TITAN_DRIVER_MODULE_LIMIT * sizeof(TITAN_DRIVER_MODULE);
+    TITAN_DRIVER_MODULES *snapshot = HeapAlloc(GetProcessHeap(), 0, capacity);
+    if (snapshot == NULL) return FALSE;
+
+    TITAN_DRIVER_REQUEST request = {TITAN_DRIVER_VERSION, sizeof(request), TITAN_DRIVER_MODULE_LIMIT, 0};
+    DWORD written = 0;
+    BOOL valid = Invoke(device, TITAN_IOCTL_MODULES, &request, snapshot, capacity, &written) &&
+                 written >= sizeof(*snapshot) && snapshot->version == TITAN_DRIVER_VERSION &&
+                 snapshot->size == sizeof(*snapshot) && snapshot->entry_size == sizeof(TITAN_DRIVER_MODULE) &&
+                 snapshot->count <= TITAN_DRIVER_MODULE_LIMIT &&
+                 written == sizeof(*snapshot) + snapshot->count * sizeof(TITAN_DRIVER_MODULE);
+    const char name[] = "TitanWorkload.sys";
+    *loaded = FALSE;
+    if (valid) {
+        const TITAN_DRIVER_MODULE *modules = (const TITAN_DRIVER_MODULE *)(snapshot + 1);
+        for (DWORD i = 0; i < snapshot->count; ++i) {
+            const TITAN_DRIVER_MODULE *module = &modules[i];
+            if (module->path_bytes > sizeof(module->path)) {
+                valid = FALSE;
+                break;
+            }
+            if (module->path_bytes < sizeof(name) - 1) continue;
+            const size_t start = module->path_bytes - (sizeof(name) - 1);
+            if ((start == 0 || module->path[start - 1] == '\\') &&
+                _strnicmp(module->path + start, name, sizeof(name) - 1) == 0) {
+                *loaded = TRUE;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, snapshot);
+    return valid;
+}
+
+static int StopWorkload(HANDLE device)
+{
+    BOOL loaded;
+    if (!FindWorkload(device, &loaded) || !loaded) {
+        fputs("A loaded TitanWorkload.sys fixture could not be verified. No stop was requested.\n", stderr);
+        return 1;
+    }
+
+    TITAN_DRIVER_REQUEST request = {TITAN_DRIVER_VERSION, sizeof(request), 0, 0};
+    DWORD written = 0;
+    if (!Invoke(device, TITAN_IOCTL_STOP_WORKLOAD, &request, NULL, 0, &written)) {
+        fprintf(stderr, "TitanMonitor's workload stop request returned Windows error %lu.\n", GetLastError());
+        return 1;
+    }
+    if (written != 0 || !FindWorkload(device, &loaded) || loaded) {
+        fputs("The stop request succeeded, but the fixture's unload could not be verified.\n", stderr);
+        return 1;
+    }
+    puts("TitanMonitor stopped TitanWorkload from kernel mode. The loaded-module snapshot confirms the unload.");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--abi") == 0) {
         puts("TITAN driver ABI and IOCTL constants passed.");
         return 0;
     }
-    if (argc != 2 || strcmp(argv[1], "--live") != 0) {
-        fputs("Use --abi for the portable ABI test or --live in a dedicated driver test VM.\n", stderr);
+    const BOOL stopWorkload = argc == 2 && strcmp(argv[1], "--stop-workload") == 0;
+    if (!stopWorkload && (argc != 2 || strcmp(argv[1], "--live") != 0)) {
+        fputs("Use --abi for the ABI test. Use --live or --stop-workload in a dedicated driver test VM.\n", stderr);
         return 2;
     }
 
@@ -156,6 +220,11 @@ int main(int argc, char **argv)
     if (device == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "Opening TitanMonitor failed with Windows error %lu.\n", GetLastError());
         return 1;
+    }
+    if (stopWorkload) {
+        int result = StopWorkload(device);
+        CloseHandle(device);
+        return result;
     }
 
     TITAN_DRIVER_REQUEST request = {0, sizeof(request), 0, 0};
