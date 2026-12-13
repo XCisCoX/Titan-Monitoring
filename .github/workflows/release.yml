@@ -39,6 +39,10 @@ jobs:
           } catch {
             $detail = $_ | Out-String
             $detail += "`n" + $_.ScriptStackTrace
+            if (Test-Path 'build-full/build-command.log') {
+              $detail += "`n--- native build log (tail) ---`n"
+              $detail += (Get-Content 'build-full/build-command.log' -Tail 40 | Out-String)
+            }
             $detail | Tee-Object -FilePath build-error.txt
             $detail | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
             $message = $detail.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
