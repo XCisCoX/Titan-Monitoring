@@ -114,9 +114,9 @@ $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
 $signFallback = @(Join-Path $repo 'build\signing-tools\c\bin\10.0.26100.0\x64\signtool.exe')
 $catFallback = @(Join-Path $repo 'build\signing-tools\c\bin\10.0.26100.0\x86\Inf2Cat.exe')
 if (Test-Path -LiteralPath $sdkBin) {
-    foreach ($version in (Get-ChildItem -LiteralPath $sdkBin -Directory | Sort-Object Name -Descending)) {
-        $signFallback += Join-Path $version.FullName 'x64\signtool.exe'
-        $catFallback += Join-Path $version.FullName 'x86\Inf2Cat.exe'
+    foreach ($sdkVersion in (Get-ChildItem -LiteralPath $sdkBin -Directory | Sort-Object Name -Descending)) {
+        $signFallback += Join-Path $sdkVersion.FullName 'x64\signtool.exe'
+        $catFallback += Join-Path $sdkVersion.FullName 'x86\Inf2Cat.exe'
     }
 }
 $signPath = Find-Application $SignTool -Fallback $signFallback
