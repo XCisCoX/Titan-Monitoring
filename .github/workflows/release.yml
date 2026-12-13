@@ -33,8 +33,27 @@ jobs:
       - name: Build full Windows package
         shell: powershell
         run: |
-          .\Build-Full.ps1 -Toolchain VisualStudio -Configuration Release `
-            -Version "${{ needs.version.outputs.version }}" -Jobs 4
+          try {
+            .\Build-Full.ps1 -Toolchain VisualStudio -Configuration Release `
+              -Version "${{ needs.version.outputs.version }}" -Jobs 4
+          } catch {
+            $detail = $_ | Out-String
+            $detail += "`n" + $_.ScriptStackTrace
+            $detail | Tee-Object -FilePath build-error.txt
+            $detail | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            throw
+          }
+
+      - name: Upload Windows build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-diagnostics
+          path: |
+            build-error.txt
+            build-full
+          if-no-files-found: ignore
+          retention-days: 2
 
       - name: Stage release asset
         shell: pwsh
