@@ -245,7 +245,11 @@ typedef struct TITAN_DRIVER_NETWORK_SNAPSHOT {
 #if defined(__cplusplus)
 #define TITAN_DRIVER_ASSERT static_assert
 #else
-#define TITAN_DRIVER_ASSERT _Static_assert
+/* C89-compatible assertion: works even when the WDK project does not pass /std:c17. */
+#define TITAN_DRIVER_ASSERT_CAT_(a, b) a##b
+#define TITAN_DRIVER_ASSERT_CAT(a, b) TITAN_DRIVER_ASSERT_CAT_(a, b)
+#define TITAN_DRIVER_ASSERT(cond, msg) \
+    typedef char TITAN_DRIVER_ASSERT_CAT(titan_abi_assert_, __LINE__)[(cond) ? 1 : -1]
 #endif
 
 TITAN_DRIVER_ASSERT(sizeof(TITAN_DRIVER_REQUEST) == 16, "TITAN request ABI");
