@@ -53,7 +53,7 @@ jobs:
           name: windows-build-diagnostics
           path: |
             build-error.txt
-            build-full
+            build-full/build-command.log
           if-no-files-found: ignore
           retention-days: 2
 

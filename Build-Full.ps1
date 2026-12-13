@@ -25,6 +25,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath($PSScriptRoot)
 $outputRoot = Join-Path $repo 'build-full'
+$buildLog = Join-Path $outputRoot 'build-command.log'
 
 function Assert-WorkspacePath([string] $Path) {
     $full = [IO.Path]::GetFullPath($Path)
@@ -89,8 +90,13 @@ function Find-Application([string] $Name, [string[]] $Fallback = @(), [switch] $
 }
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
-    & $Executable @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "$Executable failed with exit code $LASTEXITCODE." }
+    New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
+    "`n>>> $Executable $($Arguments -join ' ')" | Add-Content -LiteralPath $buildLog
+    & $Executable @Arguments 2>&1 | Tee-Object -FilePath $buildLog -Append | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        "`nFAILED with exit code $LASTEXITCODE" | Add-Content -LiteralPath $buildLog
+        throw "$Executable failed with exit code $LASTEXITCODE."
+    }
 }
 
 if (-not $PSCmdlet.ShouldProcess($repo, "Build and test TITAN, test-sign both drivers, generate installer (cleanup: $CleanUnused)")) {
