@@ -1,5 +1,6 @@
 #include "Dashboard/Performance.hpp"
 #include "Dashboard/NetworkActivity.hpp"
+#include "Dashboard/ProcessNetwork.hpp"
 #include "Dashboard/ProcessActions.hpp"
 #include "Dashboard/DriverProcess.hpp"
 #include "Dashboard/ExecutionActions.hpp"
@@ -1340,7 +1341,7 @@ private:
         if (ImGui::IsItemHovered()) {
             if (std::isfinite(network)) ImGui::SetTooltip("Received %s\nSent %s",
                 value(readings.rx / 1024., "MiB/s").c_str(), value(readings.tx / 1024., "MiB/s").c_str());
-            else ImGui::SetTooltip("No usable live TCP/UDP sample for this process yet.");
+            else ImGui::SetTooltip("Network reading unavailable. Connect to live capture and allow a sampling interval.");
         }
     }
 
@@ -1703,7 +1704,7 @@ private:
             ImGui::Text("Sent  %s", value(latest.tx, "KiB/s").c_str());
             ImGui::EndTable();
         }
-        ImGui::TextDisabled("Disk rates use observed ETW records; process network uses driver counters.");
+        ImGui::TextDisabled("Process network uses live TCP/UDP events, with driver counters when live capture is unavailable.");
         if (ui_network_ && (ui_network_->trace.events_lost || ui_network_->trace.buffers_lost ||
                             ui_network_->trace.live_delivery_lost))
             ImGui::TextDisabled("This capture reported loss. Transfer rates may be partial.");
@@ -1889,32 +1890,16 @@ private:
 
     static void sample_app_network(PerformanceSnapshot& snapshot, const Snapshot* source) {
         if (!snapshot.process_snapshot || !has_transfer_source(source)) return;
-        // A busy trace can retain only part of its last second. Use the actual
-        // trace endpoint so that interval can still provide a reading.
-        const auto end = source->last;
-        struct Traffic {
-            App& app;
-            double start;
-            double incoming{}, outgoing{};
-        };
-        std::unordered_map<DWORD, Traffic> traffic;
+        LARGE_INTEGER now{};
+        if (!QueryPerformanceCounter(&now)) return;
+        std::vector<ProcessNetworkSample> traffic;
         traffic.reserve(snapshot.apps.size());
-        for (auto& app : snapshot.apps) {
-            if (!app.first_observed) continue;
-            const auto start = transfer_start(*source, end, source->network_retained_from, app.first_observed);
-            if (end - start >= .25) traffic.try_emplace(app.pid, app, start);
-        }
-        for (const auto& point : source->network) {
-            const auto found = traffic.find(point.pid);
-            if (found == traffic.end()) continue;
-            auto& item = found->second;
-            if (point.raw >= item.app.first_observed && point.seconds >= item.start && point.seconds <= end)
-                (point.incoming ? item.incoming : item.outgoing) += static_cast<double>(point.bytes);
-        }
-        for (auto& [pid, item] : traffic) {
-            const auto elapsed = (end - item.start) * 1024.;
-            item.app.rx = item.incoming / elapsed;
-            item.app.tx = item.outgoing / elapsed;
+        for (const auto& app : snapshot.apps)
+            traffic.push_back({app.pid, app.first_observed, app.rx, app.tx});
+        sample_process_network(traffic, source, now.QuadPart);
+        for (std::size_t index = 0; index < traffic.size(); ++index) {
+            snapshot.apps[index].rx = traffic[index].rx;
+            snapshot.apps[index].tx = traffic[index].tx;
         }
     }
 
@@ -2042,6 +2027,7 @@ private:
                     identify_process_groups(result->apps);
                     sample_browser_roles(*result, prior, browser_roles);
                     sample_driver_network(*result);
+                    sample_app_network(*result, source.get());
                 }
                 sample_watches(*result, histories, source.get());
                 sample_detail(*result, detail, threads, interval, source.get());
