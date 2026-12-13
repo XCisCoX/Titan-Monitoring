@@ -10,6 +10,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 does not load System.Security by default; SignedCms
+# lives there and is used to embed the test certificate in the installer.
+try { Add-Type -AssemblyName System.Security -ErrorAction Stop } catch { }
 $stage = (Resolve-Path -LiteralPath $StageDirectory).Path
 $output = [IO.Path]::GetFullPath($OutputFile)
 $compiler = (Get-Command $MakeNsis -CommandType Application).Source
