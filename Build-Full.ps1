@@ -12,6 +12,7 @@ param(
     [ValidateSet('Release', 'Debug')] [string] $Configuration = 'Release',
     [ValidateSet('Auto', 'VisualStudio', 'Portable')] [string] $Toolchain = 'Auto',
     [ValidateRange(1, 128)] [int] $Jobs = 4,
+    [string] $Version = '0.2.0',
     [string] $MSBuild = 'msbuild.exe',
     [string] $MakeNsis = 'makensis.exe',
     [string] $SignTool = 'signtool.exe',
@@ -218,10 +219,10 @@ if (-not $signed -or -not $signed.DriverPackage) { throw 'Test signing did not r
 $installer = Join-Path $run 'TITAN-Setup-x64-TestSigned.exe'
 & (Join-Path $repo 'Installer\Build-TitanSetup.ps1') -StageDirectory $stage -OutputFile $installer `
     -MakeNsis $nsisPath -DriverPackage $signed.DriverPackage -TestCertificate $signed.PublicCertificate `
-    -WorkloadDriver $signed.WorkloadDriver | Out-Host
+    -WorkloadDriver $signed.WorkloadDriver -Version $Version | Out-Host
 Invoke-Checked $signPath @('sign', '/v', '/fd', 'SHA256', '/s', 'My', '/sha1', $signed.Thumbprint, $installer)
 $manifest = [ordered]@{
-    RunDirectory = $run; Installer = $installer; Configuration = $Configuration; Toolchain = $Toolchain
+    RunDirectory = $run; Installer = $installer; Version = $Version; Configuration = $Configuration; Toolchain = $Toolchain
     DriverPackage = $signed.DriverPackage; PublicCertificate = $signed.PublicCertificate
     CertificateThumbprint = $signed.Thumbprint; SHA256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
 }

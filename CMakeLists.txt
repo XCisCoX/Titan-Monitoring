@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Runtime output directory")
+set(TITAN_VERSION "0.2.0" CACHE STRING "Titan Monitor release version")
 
 # The dashboard, service, and driver are Windows-only. Linux builds the
 # portable archive/CLI core; it does not pretend to have a Windows kernel.
@@ -97,7 +98,7 @@ if(BUILD_TESTING)
 endif()
 install(FILES SDK/TitanInstrumentation.hpp Shared/TitanDriver.h Shared/TitanPacket.h DESTINATION include/titan)
 install(DIRECTORY Documentation/Samples DESTINATION Documentation)
-install(DIRECTORY Installer/ DESTINATION Installer FILES_MATCHING PATTERN "*.ps1")
+install(DIRECTORY Installer/ DESTINATION Installer FILES_MATCHING PATTERN "*.ps1" PATTERN "*.sh")
 install(FILES Installer/README.md DESTINATION Installer)
 install(FILES Benchmarks/DriverReplay.ps1 DESTINATION Benchmarks)
 install(FILES README.md RESEARCH.md ARCHITECTURE.md ROADMAP.md PROGRESS.md CAPABILITIES.md DRIVER_DESIGN.md

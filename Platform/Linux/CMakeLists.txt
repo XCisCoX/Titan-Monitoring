@@ -1,5 +1,6 @@
 add_executable(TitanMonitorCLI TitanArchive.cpp)
 target_compile_features(TitanMonitorCLI PRIVATE cxx_std_23)
+target_compile_definitions(TitanMonitorCLI PRIVATE TITAN_VERSION="${TITAN_VERSION}")
 target_link_libraries(TitanMonitorCLI PRIVATE titan_storage)
 if(BUILD_TESTING)
     add_test(NAME linux-cli-version COMMAND TitanMonitorCLI --version)

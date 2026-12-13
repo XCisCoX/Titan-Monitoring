@@ -6,6 +6,10 @@
 #include <string>
 #include <string_view>
 
+#ifndef TITAN_VERSION
+#define TITAN_VERSION "0.2.0"
+#endif
+
 namespace {
 
 void usage() {
@@ -29,7 +33,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view argument(argv[i]);
         if (argument == "--version") {
-            std::puts("Titan Monitor 0.2.0 (Linux archive CLI)");
+            std::printf("Titan Monitor %s (Linux archive CLI)\n", TITAN_VERSION);
             return 0;
         }
         if (argument == "--help" || argument == "-h") {

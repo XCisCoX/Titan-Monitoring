@@ -1,0 +1,118 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main, bk]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.value.outputs.version }}
+      tag: ${{ steps.value.outputs.tag }}
+    steps:
+      - name: Compute version
+        id: value
+        run: |
+          VERSION="0.2.${GITHUB_RUN_NUMBER}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows test-signed setup
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build full Windows package
+        shell: powershell
+        run: |
+          .\Build-Full.ps1 -Toolchain VisualStudio -Configuration Release `
+            -Version "${{ needs.version.outputs.version }}" -Jobs 4
+
+      - name: Stage release asset
+        shell: pwsh
+        run: |
+          $manifest = Get-Content build-full/latest.json -Raw | ConvertFrom-Json
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $asset = "TitanMonitor-Setup-x64-${{ needs.version.outputs.version }}-TestSigned.exe"
+          Copy-Item -LiteralPath $manifest.Installer -Destination "dist\$asset"
+          Copy-Item -LiteralPath (Join-Path $manifest.RunDirectory 'build-result.json') `
+            -Destination 'dist\build-result.json'
+          Get-ChildItem dist | Format-Table Name,Length
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+          if-no-files-found: error
+
+  linux:
+    name: Linux Debian package
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libsqlite3-0 dpkg-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-linux
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+          -DTITAN_VERSION="${{ needs.version.outputs.version }}"
+
+      - name: Build and test
+        run: |
+          cmake --build build-linux --parallel
+          ctest --test-dir build-linux --output-on-failure
+          ./build-linux/bin/TitanMonitorCLI --version
+
+      - name: Build Debian package
+        run: |
+          mkdir -p dist
+          bash Installer/Linux/make-deb.sh \
+            build-linux/bin/TitanMonitorCLI \
+            "${{ needs.version.outputs.version }}" \
+            "dist/titan-monitor_${{ needs.version.outputs.version }}_amd64.deb"
+
+      - name: Upload Linux release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --title "Titan Monitor $VERSION" \
+            --notes "Automated test-signed build of Titan Monitor $VERSION. Windows setup includes the test-signed driver; Linux ships the archive/replay CLI as a Debian package." \
+            dist/*

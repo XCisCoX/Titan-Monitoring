@@ -5,7 +5,8 @@ param(
     [string] $MakeNsis = 'makensis.exe',
     [string] $DriverPackage,
     [string] $TestCertificate,
-    [string] $WorkloadDriver
+    [string] $WorkloadDriver,
+    [string] $Version = '0.2.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,7 +60,11 @@ foreach ($folder in ($directories | Sort-Object Length -Descending)) {
 $checkDirectories = foreach ($folder in ($directories | Sort-Object Length)) {
     '  !insertmacro CheckDestination "$INSTDIR\{0}" 0x10' -f (Escape-Nsis $folder)
 }
-$definitions = @('!define TITAN_SETUP_HELPER "{0}"' -f (Escape-Nsis (Join-Path $stage 'bin\TitanDriverSetup.exe')))
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    throw "Installer version must be numeric dot-separated, for example 0.2.17. Got: $Version"
+}
+$definitions = @('!define TITAN_SETUP_HELPER "{0}"' -f (Escape-Nsis (Join-Path $stage 'bin\TitanDriverSetup.exe')),
+                 '!define TITAN_VERSION "{0}"' -f (Escape-Nsis $Version))
 if ($TestCertificate -and -not $DriverPackage) { throw 'A test certificate requires an embedded driver package.' }
 if ($WorkloadDriver -and -not $TestCertificate) { throw 'The workload fixture requires the test-signed installer edition.' }
 if ($DriverPackage) {

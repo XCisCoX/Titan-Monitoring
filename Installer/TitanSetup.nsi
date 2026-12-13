@@ -10,6 +10,10 @@ ShowUninstDetails show
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+
+!ifndef TITAN_VERSION
+  !define TITAN_VERSION "0.2.0"
+!endif
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
@@ -310,7 +314,7 @@ trust_enroll:
   ${OrIf} $Result == "3010"
   ${OrIf} $Result == "1604"
     WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayName" "TITAN Kernel Observatory"
-    WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayVersion" "0.2.0"
+    WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayVersion" "${TITAN_VERSION}"
     WriteRegStr HKLM "${PRODUCT_KEY}" "Publisher" "TITAN Kernel Observatory"
     WriteRegStr HKLM "${PRODUCT_KEY}" "DisplayIcon" "$INSTDIR\bin\TitanDashboard.exe"
     WriteRegStr HKLM "${PRODUCT_KEY}" "InstallLocation" "$INSTDIR"
