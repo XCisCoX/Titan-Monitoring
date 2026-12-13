@@ -32,6 +32,16 @@ struct ExecutionActions::State {
     std::vector<ProcessLease> processes;
     std::vector<ThreadLease> threads;
 
+    ~State() {
+        DWORD error{};
+        for (const auto& lease : threads) {
+            (VOID)driver_process_action(lease.identity.process, TITAN_ACTION_RESUME, lease.identity.tid, error);
+        }
+        for (const auto& lease : processes) {
+            (VOID)driver_process_action(lease.identity, TITAN_ACTION_RESUME, 0, error);
+        }
+    }
+
     ProcessLease* process_lease(ProcessIdentity identity) noexcept {
         const auto found = std::ranges::find(processes, identity, &ProcessLease::identity);
         return found == processes.end() ? nullptr : &*found;

@@ -7,15 +7,20 @@
 namespace titan::dashboard {
 namespace {
 constexpr wchar_t control_device[] = L"\\\\.\\TitanControl";
+constexpr wchar_t query_device[] = L"\\\\.\\TitanQuery";
 
-HANDLE open_control(DWORD access, DWORD& error) noexcept {
-    const HANDLE device = CreateFileW(control_device, access, 0, nullptr, OPEN_EXISTING,
+HANDLE open_device(const wchar_t* path, DWORD access, DWORD& error) noexcept {
+    const HANDLE device = CreateFileW(path, access, 0, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL, nullptr);
     if (device == INVALID_HANDLE_VALUE) {
         error = GetLastError();
         return INVALID_HANDLE_VALUE;
     }
     return device;
+}
+
+HANDLE open_query(DWORD& error) noexcept {
+    return open_device(query_device, GENERIC_READ | GENERIC_WRITE, error);
 }
 
 std::wstring wide_field(const TITAN_UINT16* value, TITAN_UINT32 chars) noexcept {
@@ -28,18 +33,15 @@ std::wstring wide_field(const TITAN_UINT16* value, TITAN_UINT32 chars) noexcept 
 bool read_process_snapshot(std::vector<DriverProcess>& processes, DWORD& error) noexcept {
     processes.clear();
     error = ERROR_SUCCESS;
-    const HANDLE device = open_control(GENERIC_READ, error);
+    const HANDLE device = open_query(error);
     if (device == INVALID_HANDLE_VALUE) return false;
 
     constexpr std::size_t capacity = TITAN_DRIVER_PROCESS_LIMIT;
     constexpr std::size_t bytes = sizeof(TITAN_DRIVER_PROCESS_SNAPSHOT) +
                                   capacity * sizeof(TITAN_DRIVER_PROCESS);
     std::vector<std::uint8_t> buffer(bytes);
-    TITAN_DRIVER_REQUEST request{};
-    request.version = TITAN_DRIVER_VERSION;
-    request.size = sizeof(request);
     DWORD returned{};
-    const BOOL ok = DeviceIoControl(device, TITAN_IOCTL_PROCESS_SNAPSHOT, &request, sizeof(request),
+    const BOOL ok = DeviceIoControl(device, TITAN_IOCTL_PROCESS_SNAPSHOT, nullptr, 0,
                                     buffer.data(), static_cast<DWORD>(buffer.size()), &returned, nullptr);
     if (!ok) {
         error = GetLastError();
@@ -91,19 +93,15 @@ bool read_process_snapshot(std::vector<DriverProcess>& processes, DWORD& error) 
 bool read_thread_snapshot(std::uint32_t pid, std::vector<DriverThread>& threads, DWORD& error) noexcept {
     threads.clear();
     error = ERROR_SUCCESS;
-    const HANDLE device = open_control(GENERIC_READ, error);
+    const HANDLE device = open_query(error);
     if (device == INVALID_HANDLE_VALUE) return false;
 
-    constexpr std::size_t capacity = 4096;
+    constexpr std::size_t capacity = TITAN_DRIVER_THREAD_LIMIT;
     constexpr std::size_t bytes = sizeof(TITAN_DRIVER_THREAD_SNAPSHOT) +
                                   capacity * sizeof(TITAN_DRIVER_THREAD);
     std::vector<std::uint8_t> buffer(bytes);
-    TITAN_DRIVER_REQUEST request{};
-    request.version = TITAN_DRIVER_VERSION;
-    request.size = sizeof(request);
-    request.arg = pid;
     DWORD returned{};
-    const BOOL ok = DeviceIoControl(device, TITAN_IOCTL_THREAD_SNAPSHOT, &request, sizeof(request),
+    const BOOL ok = DeviceIoControl(device, TITAN_IOCTL_THREAD_SNAPSHOT, nullptr, 0,
                                     buffer.data(), static_cast<DWORD>(buffer.size()), &returned, nullptr);
     if (!ok) {
         error = GetLastError();
@@ -128,6 +126,7 @@ bool read_thread_snapshot(std::uint32_t pid, std::vector<DriverThread>& threads,
     const auto* records = reinterpret_cast<const TITAN_DRIVER_THREAD*>(buffer.data() + sizeof(*header));
     for (TITAN_UINT32 index = 0; index < header->count; ++index) {
         const auto& record = records[index];
+        if (static_cast<std::uint32_t>(record.pid) != pid) continue;
         DriverThread thread;
         thread.pid = static_cast<std::uint32_t>(record.pid);
         thread.tid = static_cast<std::uint32_t>(record.tid);
@@ -147,18 +146,15 @@ bool read_thread_snapshot(std::uint32_t pid, std::vector<DriverThread>& threads,
 bool read_network_snapshot(std::vector<DriverNetwork>& network, DWORD& error) noexcept {
     network.clear();
     error = ERROR_SUCCESS;
-    const HANDLE device = open_control(GENERIC_READ, error);
+    const HANDLE device = open_query(error);
     if (device == INVALID_HANDLE_VALUE) return false;
 
     constexpr std::size_t capacity = 256;
     constexpr std::size_t bytes = sizeof(TITAN_DRIVER_NETWORK_SNAPSHOT) +
                                   capacity * sizeof(TITAN_DRIVER_NETWORK);
     std::vector<std::uint8_t> buffer(bytes);
-    TITAN_DRIVER_REQUEST request{};
-    request.version = TITAN_DRIVER_VERSION;
-    request.size = sizeof(request);
     DWORD returned{};
-    const BOOL ok = DeviceIoControl(device, TITAN_IOCTL_NETWORK_SNAPSHOT, &request, sizeof(request),
+    const BOOL ok = DeviceIoControl(device, TITAN_IOCTL_NETWORK_SNAPSHOT, nullptr, 0,
                                     buffer.data(), static_cast<DWORD>(buffer.size()), &returned, nullptr);
     if (!ok) {
         error = GetLastError();
@@ -194,7 +190,7 @@ bool read_network_snapshot(std::vector<DriverNetwork>& network, DWORD& error) no
 bool driver_process_action(ProcessIdentity identity, std::uint32_t action, std::uint32_t tid,
                            DWORD& error) noexcept {
     error = ERROR_SUCCESS;
-    const HANDLE device = open_control(GENERIC_READ | GENERIC_WRITE, error);
+    const HANDLE device = open_device(control_device, GENERIC_READ | GENERIC_WRITE, error);
     if (device == INVALID_HANDLE_VALUE) return false;
 
     TITAN_DRIVER_ACTION request{};

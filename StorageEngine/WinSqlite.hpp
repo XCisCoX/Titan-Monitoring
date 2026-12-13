@@ -1,6 +1,13 @@
 #pragma once
 #include "Shared/Utf.hpp"
+#include <cstdint>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace titan {
 namespace sqlite {
@@ -13,8 +20,14 @@ constexpr int read_only = 1, read_write = 2;
 class Api {
 public:
     Api() {
+#ifdef _WIN32
         library_ = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library_) throw std::runtime_error("Windows system SQLite is unavailable");
+#else
+        library_ = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!library_) library_ = dlopen("libsqlite3.so", RTLD_NOW | RTLD_LOCAL);
+        if (!library_) throw std::runtime_error("System SQLite is unavailable");
+#endif
         try {
             load(open, "sqlite3_open_v2");
             load(close, "sqlite3_close");
@@ -30,12 +43,12 @@ public:
             load(bind_blob, "sqlite3_bind_blob");
             load(message, "sqlite3_errmsg");
         } catch (...) {
-            FreeLibrary(library_);
+            unload();
             throw;
         }
     }
 
-    ~Api() { FreeLibrary(library_); }
+    ~Api() { unload(); }
     Api(const Api&) = delete;
     Api& operator=(const Api&) = delete;
 
@@ -56,10 +69,25 @@ public:
 private:
     template<class T>
     void load(T& address, const char* name) {
-        address = reinterpret_cast<T>(GetProcAddress(library_, name));
-        if (!address) throw std::runtime_error(std::string("Windows SQLite export unavailable: ") + name);
+#ifdef _WIN32
+        address = reinterpret_cast<T>(GetProcAddress(static_cast<HMODULE>(library_), name));
+#else
+        address = reinterpret_cast<T>(dlsym(library_, name));
+#endif
+        if (!address) throw std::runtime_error(std::string("SQLite export unavailable: ") + name);
     }
-    HMODULE library_{};
+
+    void unload() noexcept {
+        if (!library_) return;
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(library_));
+#else
+        dlclose(library_);
+#endif
+        library_ = nullptr;
+    }
+
+    void* library_{};
 };
 
 class Connection {

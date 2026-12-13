@@ -492,9 +492,10 @@ static VOID TitanPacketInspect(const FWPS_INCOMING_VALUES0 *Values, const FWPS_I
         return;
     }
     const BOOLEAN flowEstablished = layout->Direction == MAXUSHORT;
-    const BOOLEAN selected = flowEstablished &&
+    const BOOLEAN targetPacket =
         FWPS_IS_METADATA_FIELD_PRESENT(Metadata, FWPS_METADATA_FIELD_PROCESS_ID) &&
         Metadata->processId == (ULONG)Active;
+    const BOOLEAN selected = flowEstablished && targetPacket;
     TITAN_PACKET_TUPLE tuple = {0};
     if ((!flowEstablished || selected) && !TitanPacketTuple(Values, layout, &tuple)) {
         return;
@@ -520,6 +521,11 @@ static VOID TitanPacketInspect(const FWPS_INCOMING_VALUES0 *Values, const FWPS_I
         }
     }
     TitanReleaseGate(gate);
+    // Capture data on connections that existed before capture started. The
+    // flow table only learns flows from ALE_FLOW_ESTABLISHED indications.
+    if (!known && targetPacket && !flowEstablished) {
+        known = TRUE;
+    }
     if (!known) {
         return;
     }

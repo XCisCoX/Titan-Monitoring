@@ -441,7 +441,8 @@ static NTSTATUS TitanThreadAction(_In_ const TITAN_DRIVER_ACTION *Action)
     return status;
 }
 
-NTSTATUS TitanProcessControl(_In_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack, _Out_ ULONG_PTR *Written)
+NTSTATUS TitanProcessControl(_In_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack,
+                             _Out_ ULONG_PTR *Written, _In_ BOOLEAN QueryOnly)
 {
     const ULONG code = Stack->Parameters.DeviceIoControl.IoControlCode;
     const ULONG input = Stack->Parameters.DeviceIoControl.InputBufferLength;
@@ -449,15 +450,10 @@ NTSTATUS TitanProcessControl(_In_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack, _Out_
     PVOID buffer = Irp->AssociatedIrp.SystemBuffer;
 
     *Written = 0;
-    if (code == TITAN_IOCTL_PROCESS_SNAPSHOT || code == TITAN_IOCTL_THREAD_SNAPSHOT ||
-        code == TITAN_IOCTL_NETWORK_SNAPSHOT) {
-        if (Stack->FileObject == NULL || !Stack->FileObject->ReadAccess) {
-            return STATUS_ACCESS_DENIED;
-        }
-    } else {
-        if (Stack->FileObject == NULL || !Stack->FileObject->WriteAccess) {
-            return STATUS_ACCESS_DENIED;
-        }
+    const BOOLEAN snapshot = code == TITAN_IOCTL_PROCESS_SNAPSHOT ||
+        code == TITAN_IOCTL_THREAD_SNAPSHOT || code == TITAN_IOCTL_NETWORK_SNAPSHOT;
+    if (QueryOnly && !snapshot) {
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
 
     if (code == TITAN_IOCTL_PROCESS_ACTION) {
@@ -473,20 +469,19 @@ NTSTATUS TitanProcessControl(_In_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack, _Out_
         return action.tid == 0 ? TitanProcessAction(&action) : TitanThreadAction(&action);
     }
 
-    if (input != sizeof(TITAN_DRIVER_REQUEST) || buffer == NULL) {
+    /*
+     * Snapshots are output-only METHOD_BUFFERED requests. Keeping the input
+     * length at zero lets a read-only handle use them; a buffered request with
+     * an input buffer requires FILE_WRITE_DATA at the I/O manager.
+     */
+    if (input != 0 || buffer == NULL) {
         return STATUS_INFO_LENGTH_MISMATCH;
-    }
-    TITAN_DRIVER_REQUEST request;
-    RtlCopyMemory(&request, buffer, sizeof(request));
-    if (request.version != TITAN_DRIVER_VERSION || request.size != sizeof(request) ||
-        request.reserved != 0) {
-        return STATUS_INVALID_PARAMETER;
     }
     if (code == TITAN_IOCTL_PROCESS_SNAPSHOT) {
         return TitanProcessSnapshot(buffer, output, Written);
     }
     if (code == TITAN_IOCTL_THREAD_SNAPSHOT) {
-        return TitanThreadSnapshot(request.arg, buffer, output, Written);
+        return TitanThreadSnapshot(0, buffer, output, Written);
     }
     if (code == TITAN_IOCTL_NETWORK_SNAPSHOT) {
         return TitanNetworkSnapshot(buffer, output, Written);

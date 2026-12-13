@@ -1,14 +1,24 @@
 cmake_minimum_required(VERSION 3.25)
-project(TitanKernelObservatory VERSION 0.2.0 LANGUAGES C CXX)
+project(TitanMonitor VERSION 0.2.0 LANGUAGES C CXX)
 
-if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "TITAN requires a 64-bit Windows user-mode toolchain")
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Titan Monitor requires a 64-bit toolchain")
 endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Runtime output directory")
+
+# The dashboard, service, and driver are Windows-only. Linux builds the
+# portable archive/CLI core; it does not pretend to have a Windows kernel.
+if(NOT WIN32)
+    include(CTest)
+    add_subdirectory(StorageEngine)
+    add_subdirectory(Platform/Linux)
+    return()
+endif()
+
 add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
                         _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 if(MINGW)

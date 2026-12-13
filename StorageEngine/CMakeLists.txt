@@ -11,6 +11,11 @@ FetchContent_Declare(titan_zstd
     SOURCE_SUBDIR build/cmake)
 FetchContent_MakeAvailable(titan_zstd)
 add_library(titan_storage STATIC Archive.cpp)
-target_link_libraries(titan_storage PUBLIC titan_trace PRIVATE libzstd_static)
+if(WIN32)
+    target_link_libraries(titan_storage PUBLIC titan_trace PRIVATE libzstd_static)
+else()
+    target_include_directories(titan_storage PUBLIC "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(titan_storage PRIVATE libzstd_static ${CMAKE_DL_LIBS})
+endif()
 install(FILES "${titan_zstd_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME Zstandard.txt)
 

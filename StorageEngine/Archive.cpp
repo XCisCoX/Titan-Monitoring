@@ -1,6 +1,15 @@
 #include "StorageEngine/Archive.hpp"
 #include "StorageEngine/WinSqlite.hpp"
 #include <zstd.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -98,11 +107,19 @@ bool decode(std::span<const unsigned char>& input, Event& event) {
 
 std::wstring reserve(const std::wstring& new_file, std::uint64_t budget) {
     if (budget < maximum_block) throw std::invalid_argument("Archive budget must be at least 2 MiB");
+#ifdef _WIN32
     const auto file = CreateFileW(new_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         throw std::runtime_error("Cannot create new archive, Windows status " + std::to_string(GetLastError()));
     CloseHandle(file);
+#else
+    const auto path = utf8(new_file);
+    const int file = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (file < 0)
+        throw std::runtime_error(std::string("Cannot create new archive: ") + std::strerror(errno));
+    ::close(file);
+#endif
     return new_file;
 }
 

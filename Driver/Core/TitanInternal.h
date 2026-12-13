@@ -89,8 +89,12 @@ BOOLEAN TitanIsProtectionDevice(PDEVICE_OBJECT Device);
 NTSTATUS TitanProtectionDispatch(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
 NTSTATUS TitanUnprotectProcess(ULONG ProcessId);
 NTSTATUS TitanTerminateProcess(ULONG ProcessId);
-NTSTATUS TitanProcessControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
+NTSTATUS TitanProcessControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written, BOOLEAN QueryOnly);
 NTSTATUS TitanNetworkSnapshot(TITAN_DRIVER_NETWORK_SNAPSHOT *Header, ULONG OutputSize, ULONG_PTR *Written);
 VOID TitanProcessInitialize(VOID);
+NTSTATUS TitanQueryInitialize(PDRIVER_OBJECT Driver);
+VOID TitanQueryDelete(VOID);
+BOOLEAN TitanIsQueryDevice(PDEVICE_OBJECT Device);
+NTSTATUS TitanQueryDispatch(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG_PTR *Written);
 
 #endif

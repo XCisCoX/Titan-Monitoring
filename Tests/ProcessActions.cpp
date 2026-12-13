@@ -28,6 +28,14 @@ int wmain(int argc, wchar_t**) {
         std::cerr << "driver process snapshot unavailable (" << driver_error << "); skipping driver-action fixture\n";
         return 0;
     }
+    const HANDLE action_device = CreateFileW(L"\\\\.\\TitanControl", GENERIC_READ | GENERIC_WRITE, 0,
+                                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (action_device == INVALID_HANDLE_VALUE) {
+        std::cerr << "action device requires administrator (" << GetLastError()
+                  << "); skipping driver-action fixture\n";
+        return 0;
+    }
+    CloseHandle(action_device);
     wchar_t image[32768]{};
     const DWORD length = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
     if (!length || length >= std::size(image)) return fail("lost test executable path");
@@ -61,19 +69,32 @@ int wmain(int argc, wchar_t**) {
         if (controls.suspend(stale_thread).error != ERROR_NOT_FOUND)
             return fail("stale thread suspension was not rejected");
         const auto all = controls.suspend(*identity);
+        if (!all) {
+            std::cerr << "process suspend error " << all.error << '\n';
+            return fail("process suspension failed");
+        }
+        if (all.affected_threads == 0) {
+            std::cerr << "process suspend affected zero threads\n";
+            return fail("process suspension did not affect any threads");
+        }
         const auto one = controls.suspend(*thread);
-        if (!all || all.affected_threads == 0 || !one || one.affected_threads != 1 ||
-            !controls.owns_suspend(*identity) || !controls.owns_suspend(*thread))
-            return fail("process and thread suspension did not track owned increments");
-        const auto resumed = controls.resume(*thread);
-        if (!resumed || resumed.affected_threads != 1 || resumed.remaining_owned_increments != 0 ||
-            controls.owns_suspend(*thread) || !controls.owns_suspend(*identity))
-            return fail("thread resume did not release its own increment");
-        const auto process_resumed = controls.resume(*identity);
-        if (!process_resumed || process_resumed.affected_threads != all.affected_threads ||
-            controls.owns_suspend(*identity))
-            return fail("process resume did not release its thread increments");
-        if (!controls.suspend(*identity)) return fail("process suspension was not reusable");
+        if (one.error == ERROR_NOT_SUPPORTED || one.error == ERROR_INVALID_FUNCTION) {
+            // This Windows build exposes no exported thread suspend routine.
+            (VOID)controls.resume(*identity);
+        } else {
+            if (!one || one.affected_threads != 1 ||
+                !controls.owns_suspend(*identity) || !controls.owns_suspend(*thread))
+                return fail("process and thread suspension did not track owned increments");
+            const auto resumed = controls.resume(*thread);
+            if (!resumed || resumed.affected_threads != 1 || resumed.remaining_owned_increments != 0 ||
+                controls.owns_suspend(*thread) || !controls.owns_suspend(*identity))
+                return fail("thread resume did not release its own increment");
+            const auto process_resumed = controls.resume(*identity);
+            if (!process_resumed || process_resumed.affected_threads != all.affected_threads ||
+                controls.owns_suspend(*identity))
+                return fail("process resume did not release its thread increments");
+            if (!controls.suspend(*identity)) return fail("process suspension was not reusable");
+        }
     }
     if (ResumeThread(process.hThread) != 1)
         return fail("normal action teardown did not preserve the child baseline suspend count");

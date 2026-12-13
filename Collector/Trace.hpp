@@ -1,5 +1,21 @@
 #pragma once
+
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdint>
+#include <cstring>
+
+struct GUID {
+    std::uint32_t Data1{};
+    std::uint16_t Data2{};
+    std::uint16_t Data3{};
+    std::uint8_t Data4[8]{};
+};
+
+using DWORD = std::uint32_t;
+#endif
+
 #include <cstdint>
 #include <functional>
 #include <stop_token>
@@ -7,7 +23,7 @@
 #include <vector>
 
 namespace titan {
-constexpr std::uint32_t unknown_id = UINT32_MAX;
+constexpr std::uint32_t unknown_id = 0xFFFFFFFFu;
 constexpr std::uint32_t reconciled_image_flag = 1u << 29;
 
 enum class Kind {

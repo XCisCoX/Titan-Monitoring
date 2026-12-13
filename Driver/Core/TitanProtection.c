@@ -95,6 +95,7 @@ ZwQueryInformationProcess(
     );
 
 static PDEVICE_OBJECT TitanProtectionDevice;
+static PDEVICE_OBJECT TitanQueryDevice;
 static FAST_MUTEX TitanProtectionLock;
 static ULONG TitanProtectionOffset;
 static BOOLEAN TitanProtectionOffsetKnown;
@@ -102,10 +103,17 @@ static BOOLEAN TitanProtectionOffsetKnown;
 DECLARE_CONST_UNICODE_STRING(TitanProtectionName, L"\\Device\\TitanControl");
 DECLARE_CONST_UNICODE_STRING(TitanProtectionLinkName, L"\\DosDevices\\Global\\TitanControl");
 DECLARE_CONST_UNICODE_STRING(TitanControlSddl,
-    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;WD)");
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+DECLARE_CONST_UNICODE_STRING(TitanQueryName, L"\\Device\\TitanQuery");
+DECLARE_CONST_UNICODE_STRING(TitanQueryLinkName, L"\\DosDevices\\Global\\TitanQuery");
+DECLARE_CONST_UNICODE_STRING(TitanQuerySddl,
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)");
 
 static const GUID TitanProtectionSecurityClass = {
     0x9e5c6f2a, 0x4d31, 0x4e0b, {0x88, 0x27, 0x13, 0x54, 0x0c, 0x99, 0x71, 0x42}
+};
+static const GUID TitanQuerySecurityClass = {
+    0x2c1d7e64, 0x7a93, 0x4f8d, {0x9b, 0x18, 0x5e, 0x73, 0x6f, 0x22, 0x41, 0x8d}
 };
 
 static NTSTATUS TitanFindProtectionOffset(_Out_ PULONG ProtectionOffset)
@@ -294,13 +302,10 @@ static NTSTATUS TitanProtectionControl(PIRP Irp, PIO_STACK_LOCATION Stack, ULONG
 
     if (code == TITAN_IOCTL_PROCESS_SNAPSHOT || code == TITAN_IOCTL_THREAD_SNAPSHOT ||
         code == TITAN_IOCTL_PROCESS_ACTION || code == TITAN_IOCTL_NETWORK_SNAPSHOT) {
-        return TitanProcessControl(Irp, Stack, Written);
+        return TitanProcessControl(Irp, Stack, Written, FALSE);
     }
     if (code != TITAN_IOCTL_UNPROTECT_PROCESS && code != TITAN_IOCTL_TERMINATE_PROCESS) {
         return STATUS_INVALID_DEVICE_REQUEST;
-    }
-    if (IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA | FILE_WRITE_DATA) != STATUS_SUCCESS) {
-        return STATUS_ACCESS_DENIED;
     }
     if (input != sizeof(TITAN_DRIVER_REQUEST) || output != 0 || buffer == NULL) {
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -386,4 +391,66 @@ VOID TitanProtectionDelete(VOID)
     IoDeleteSymbolicLink((PUNICODE_STRING)&TitanProtectionLinkName);
     IoDeleteDevice(TitanProtectionDevice);
     TitanProtectionDevice = NULL;
+}
+
+BOOLEAN TitanIsQueryDevice(_In_ PDEVICE_OBJECT Device)
+{
+    return TitanQueryDevice != NULL && Device == TitanQueryDevice;
+}
+
+NTSTATUS TitanQueryDispatch(_In_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack,
+                            _Out_ ULONG_PTR *Written)
+{
+    *Written = 0;
+    switch (Stack->MajorFunction) {
+    case IRP_MJ_CREATE:
+        if (ReadAcquire(&Titan.Closing) != 0) {
+            return STATUS_DELETE_PENDING;
+        }
+        if (Stack->FileObject->FileName.Length != 0 || Stack->FileObject->RelatedFileObject != NULL) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        *Written = FILE_OPENED;
+        return STATUS_SUCCESS;
+    case IRP_MJ_CLEANUP:
+    case IRP_MJ_CLOSE:
+        return STATUS_SUCCESS;
+    case IRP_MJ_DEVICE_CONTROL:
+        return TitanProcessControl(Irp, Stack, Written, TRUE);
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+NTSTATUS TitanQueryInitialize(_In_ PDRIVER_OBJECT Driver)
+{
+    NTSTATUS status = IoCreateDeviceSecure(
+        Driver, 0, (PUNICODE_STRING)&TitanQueryName, TITAN_DRIVER_DEVICE_TYPE,
+        FILE_DEVICE_SECURE_OPEN, TRUE, &TitanQuerySddl,
+        &TitanQuerySecurityClass, &TitanQueryDevice);
+    if (!NT_SUCCESS(status)) {
+        TitanQueryDevice = NULL;
+        return status;
+    }
+
+    status = IoCreateSymbolicLink((PUNICODE_STRING)&TitanQueryLinkName,
+                                  (PUNICODE_STRING)&TitanQueryName);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(TitanQueryDevice);
+        TitanQueryDevice = NULL;
+        return status;
+    }
+
+    TitanQueryDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}
+
+VOID TitanQueryDelete(VOID)
+{
+    if (TitanQueryDevice == NULL) {
+        return;
+    }
+    IoDeleteSymbolicLink((PUNICODE_STRING)&TitanQueryLinkName);
+    IoDeleteDevice(TitanQueryDevice);
+    TitanQueryDevice = NULL;
 }
