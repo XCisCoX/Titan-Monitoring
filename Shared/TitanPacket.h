@@ -72,7 +72,10 @@ typedef struct TITAN_PACKET_MESSAGE {
 #if defined(__cplusplus)
 #define TITAN_PACKET_ASSERT static_assert
 #else
-#define TITAN_PACKET_ASSERT _Static_assert
+#define TITAN_PACKET_ASSERT_CAT_(a, b) a##b
+#define TITAN_PACKET_ASSERT_CAT(a, b) TITAN_PACKET_ASSERT_CAT_(a, b)
+#define TITAN_PACKET_ASSERT(cond, msg) \
+    typedef char TITAN_PACKET_ASSERT_CAT(titan_packet_abi_assert_, __LINE__)[(cond) ? 1 : -1]
 #endif
 
 TITAN_PACKET_ASSERT(sizeof(TITAN_PACKET_CONFIG) == 24, "TITAN packet config ABI");
