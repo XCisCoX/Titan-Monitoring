@@ -41,6 +41,8 @@ jobs:
             $detail += "`n" + $_.ScriptStackTrace
             $detail | Tee-Object -FilePath build-error.txt
             $detail | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            $line = ($detail -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+            Write-Output "::error title=Windows build failed::$($line.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A'))"
             throw
           }
 
