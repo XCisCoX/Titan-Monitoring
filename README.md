@@ -8,7 +8,7 @@
 
 <p align="center">
   Native Windows system observability, from live resource usage to kernel events.<br>
-  Portable archive analysis on Linux.
+  A native Linux desktop, collector service and portable report analysis.
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ A system slows down. Memory climbs. A process starts talking to an unfamiliar en
 
 **Titan Monitor brings those investigations into one workspace.** Watch CPU, memory, disk and network activity, identify the applications involved, and move into process details, driver samples, packets or a recorded timeline. Keep the evidence in ETL or `.titan` archives and return to it later.
 
-The Windows desktop is built with **C++23, Win32, Direct3D 11, Dear ImGui and ImPlot**. Virtualized tables, bounded histories and background collection keep the interface focused on the work. The Linux package brings the portable archive/replay core to the command line.
+The desktops use **C++23, Dear ImGui and ImPlot**, with Win32/Direct3D 11 on Windows and SDL2 on Linux. Shared Titan styling, bounded histories and background collection keep the interface focused on the work. Both packages include a desktop, Report Viewer, collector service and CLI.
 
 ## What you can investigate
 
@@ -68,8 +68,8 @@ The Windows desktop is built with **C++23, Win32, Direct3D 11, Dear ImGui and Im
 | Platform | Choose this asset | Available experience |
 | --- | --- | --- |
 | **Windows x64** | `TitanMonitor-Setup-x64-…-TestSigned.exe` | Desktop dashboard, collector service, CLI and test-signed kernel driver. |
-| **Linux x64 / Debian or Ubuntu** | `titan-monitor_…_amd64.deb` | Portable `.titan` archive/replay CLI. |
-| **Build it yourself** | [Source and build guide](BUILD.md) | Build the Windows application or Linux archive core with CMake. |
+| **Linux x64 / Debian or Ubuntu** | `titan-monitor_…_amd64.deb` | Native desktop, Report Viewer, systemd collector, `.titan` recording and CLI. |
+| **Build it yourself** | [Source and build guide](BUILD.md) | Build the Windows or Linux desktop and collectors with CMake. |
 
 **Windows development packages use a test-signed driver.** Follow the [Windows setup guide](Installer/README.md) in an isolated test VM for driver-backed monitoring. Offline recording analysis works without installing the collector or kernel driver.
 
@@ -95,17 +95,21 @@ To try recorded analysis from a source build:
 .\build-vs\bin\Release\TitanDashboard.exe --open Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl
 ```
 
-### Linux archive analysis
+### Linux desktop
 
-Download the Debian package, then install and inspect a recording:
+Install the full Debian package and launch the desktop:
 
 ```bash
 sudo apt install ./titan-monitor_*_amd64.deb
-TitanMonitorCLI --version
+TitanDashboard
+systemctl status titan-monitor.service
+TitanReportViewer --open capture.titan
 TitanMonitorCLI --archive-input capture.titan --stats
 ```
 
-The platform split is intentional: the Windows package provides live desktop monitoring; the Linux package provides portable archive analysis.
+The package enables the collector and installs application-menu launchers. Linux collects resource usage, processes, threads, disk rates, socket inventories and loaded modules through existing kernel interfaces; no extra kernel driver is needed. Full packet bytes are optional and require service authorization. See the [Linux installation and source guide](Installer/Linux/README.md) for permissions and coverage.
+
+![Titan Monitor running in Debian under QEMU](docs/ui-ux/screenshots/after/linux-qemu-timeline.png)
 
 ## Follow the evidence
 
@@ -174,18 +178,20 @@ Build outputs and installer paths are recorded in `build-full/latest.json`. For 
 
 ### Linux
 
-With a C++23 compiler, CMake, Ninja and SQLite installed:
+Install the desktop development dependencies, then build:
 
 ```bash
 git clone https://github.com/XCisCoX/Titan-Monitoring.git
 cd Titan-Monitoring
+sudo apt install build-essential cmake ninja-build pkg-config libsdl2-dev libsdl2-image-dev libsqlite3-dev dpkg-dev fonts-dejavu-core xvfb xauth
 cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux --parallel
 ctest --test-dir build-linux --output-on-failure
-./build-linux/bin/TitanMonitorCLI --archive-input capture.titan --stats
+./build-linux/bin/TitanDashboard
+bash Installer/Linux/make-deb.sh build-linux/bin 0.2.0 build-linux/titan-monitor_0.2.0_amd64.deb
 ```
 
-The build fetches pinned Dear ImGui, ImPlot and Zstandard sources where required. The dashboard uses native Windows rendering; the portable archive core builds separately on Linux.
+The build fetches pinned Dear ImGui, ImPlot and Zstandard sources. Linux uses native SDL2 windows and rendering, including a software-renderer fallback.
 
 ## Keyboard shortcuts
 
@@ -208,7 +214,7 @@ Windows dashboard · Win32 / Direct3D 11 / ImGui / ImPlot
 
 Shared archive core · SQLite indexes / Zstandard compression
     ├── Windows capture and export tools
-    └── Linux archive/replay CLI
+    └── Linux desktop / procfs and packet collector / Report Viewer / CLI
 ```
 
 | Code | Responsibility |
@@ -219,7 +225,7 @@ Shared archive core · SQLite indexes / Zstandard compression
 | [`Collector/`](Collector/) | ETW capture, decoding and symbol support. |
 | [`CorrelationEngine/`](CorrelationEngine/) | Scheduling, module tracking and driver attribution. |
 | [`StorageEngine/`](StorageEngine/) | Compressed archives and indexes. |
-| [`Platform/Linux/`](Platform/Linux/) | Portable archive CLI. |
+| [`Platform/Linux/`](Platform/Linux/) | Linux desktop, procfs collector, authenticated service protocol, recording and replay. |
 | [`Tests/`](Tests/) | Core, protocol, replay, process, icon and TLS regression checks. |
 
 ## Documentation

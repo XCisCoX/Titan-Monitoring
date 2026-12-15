@@ -1,0 +1,31 @@
+[Unit]
+Description=Titan Monitor Linux collector
+Documentation=https://github.com/XCisCoX/Titan-Monitoring
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/titan-monitor-service
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=titan-monitor
+RuntimeDirectoryMode=0755
+UMask=0077
+User=root
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

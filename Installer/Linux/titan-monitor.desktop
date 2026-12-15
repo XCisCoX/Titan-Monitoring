@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Titan Monitor
+Comment=System resources, processes, network, kernel modules and recordings
+Exec=TitanDashboard
+Icon=titan-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=cpu;memory;network;processes;monitor;

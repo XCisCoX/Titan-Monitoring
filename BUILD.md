@@ -1,5 +1,29 @@
 # Build and run
 
+## Linux desktop and Debian package
+
+The Linux `.deb` contains **TitanDashboard**, **TitanReportViewer**, **TitanMonitorCLI**
+and the automatically enabled **titan-monitor.service** collector, with desktop launchers
+and a `.titan` MIME handler. It uses SDL2 with the shared ImGui/ImPlot Titan theme and
+the same compressed archive/report model. A custom kernel driver is unnecessary for
+the implemented procfs, sysfs and opt-in `AF_PACKET` collectors.
+
+```bash
+sudo apt install build-essential cmake ninja-build pkg-config libsdl2-dev \
+  libsdl2-image-dev libsqlite3-dev dpkg-dev fonts-dejavu-core xvfb xauth
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-linux --parallel 2
+ctest --test-dir build-linux --output-on-failure
+bash Installer/Linux/make-deb.sh build-linux/bin 0.2.0 build-linux/titan-monitor_0.2.0_amd64.deb
+sudo apt install ./build-linux/titan-monitor_0.2.0_amd64.deb
+TitanDashboard
+```
+
+The package builder requires all four binaries and computes shared-library dependencies
+from them. CI builds on Debian 12 and validates the full desktop/service payload before
+publishing. Source coverage, permission scope, recording behavior and removal details
+are documented in [Linux setup](Installer/Linux/README.md).
+
 ## Full test-signed build
 
 Run the root script from PowerShell on x64 Windows:

@@ -4,9 +4,9 @@
 #include <atomic>
 #include <cstdint>
 #include <string_view>
+#include "Shared/InstrumentationProvider.hpp"
 
 namespace titan::instrumentation {
-inline constexpr GUID provider{0x0dcf92af, 0x4ea2, 0x4fc9, {0xa8,0x6a,0xe9,0xc0,0x23,0xa4,0x4f,0x92}};
 enum class Operation : USHORT { begin = 1, end, counter, event };
 
 #if !defined(TITAN_DISABLE_INSTRUMENTATION)

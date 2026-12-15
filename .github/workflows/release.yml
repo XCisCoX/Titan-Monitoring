@@ -43,8 +43,9 @@ jobs:
               $detail += "`n--- native build log (tail) ---`n"
               $detail += (Get-Content 'build-full/build-command.log' -Tail 40 | Out-String)
             }
-            $detail | Tee-Object -FilePath build-error.txt
-            $detail | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            $detail | Set-Content -LiteralPath build-error.txt -Encoding UTF8
+            Write-Output $detail
+            $detail | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
             $message = $detail.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
             Write-Output "::error title=Windows build failed::$message"
             throw
@@ -58,6 +59,7 @@ jobs:
           path: |
             build-error.txt
             build-full/build-command.log
+            build-full/cmake-vs-Release/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
           retention-days: 2
 
@@ -83,14 +85,15 @@ jobs:
     name: Linux Debian package
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    container: debian:bookworm
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libsqlite3-0 dpkg-dev
+          apt-get update
+          apt-get install -y ca-certificates git cmake ninja-build g++ pkg-config libsdl2-dev libsdl2-image-dev libsqlite3-dev dpkg-dev fonts-dejavu-core xvfb xauth python3
 
       - name: Configure
         run: >
@@ -102,7 +105,7 @@ jobs:
 
       - name: Build and test
         run: |
-          cmake --build build-linux --parallel
+          cmake --build build-linux --parallel 2
           ctest --test-dir build-linux --output-on-failure
           ./build-linux/bin/TitanMonitorCLI --version
 
@@ -110,9 +113,12 @@ jobs:
         run: |
           mkdir -p dist
           bash Installer/Linux/make-deb.sh \
-            build-linux/bin/TitanMonitorCLI \
+            build-linux/bin \
             "${{ needs.version.outputs.version }}" \
             "dist/titan-monitor_${{ needs.version.outputs.version }}_amd64.deb"
+
+      - name: Validate full desktop package
+        run: bash Tests/LinuxPackage.sh "dist/titan-monitor_${{ needs.version.outputs.version }}_amd64.deb"
 
       - name: Upload Linux release asset
         uses: actions/upload-artifact@v4
@@ -140,5 +146,5 @@ jobs:
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
             --title "Titan Monitor $VERSION" \
-            --notes "Automated test-signed build of Titan Monitor $VERSION. Windows setup includes the test-signed driver; Linux ships the archive/replay CLI as a Debian package." \
+            --notes "Titan Monitor $VERSION. Windows setup includes the test-signed driver. The Debian package includes the Linux desktop, Report Viewer, archive CLI and collector service." \
             dist/*

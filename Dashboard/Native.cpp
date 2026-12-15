@@ -643,12 +643,14 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
                 break;
             }
         }
-        if (rendered && !IsWindowVisible(window)) {
+        // Bounded smoke runs must keep exercising the UI while asynchronous
+        // report replay finishes, including on hidden/occluded CI desktops.
+        if (!smoke_duration.count() && rendered && !IsWindowVisible(window)) {
             ++measurements.hidden_waits;
             MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             continue;
         }
-        if (occluded) {
+        if (!smoke_duration.count() && occluded) {
             ++measurements.occlusion_tests;
             result = renderer.swap_chain->Present(0, DXGI_PRESENT_TEST);
             if (result == DXGI_STATUS_OCCLUDED) {

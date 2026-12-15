@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Titan Report Viewer
+Comment=Inspect recorded Titan monitoring data
+Exec=TitanReportViewer --open %f
+Icon=titan-monitor
+Terminal=false
+Categories=System;Monitor;
+MimeType=application/x-titan-recording;

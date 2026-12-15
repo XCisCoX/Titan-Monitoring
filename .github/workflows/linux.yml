@@ -1,18 +1,19 @@
-name: Linux archive core
+name: Linux desktop and service
 on:
   pull_request:
   workflow_dispatch:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    container: debian:bookworm
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ libsqlite3-0
+          apt-get update
+          apt-get install -y ca-certificates git cmake ninja-build g++ pkg-config libsdl2-dev libsdl2-image-dev libsqlite3-dev dpkg-dev fonts-dejavu-core xvfb xauth python3
 
       - name: Configure
         run: >
@@ -22,7 +23,7 @@ jobs:
           -DBUILD_TESTING=ON
 
       - name: Build
-        run: cmake --build build-linux --parallel
+        run: cmake --build build-linux --parallel 2
 
       - name: Test
         run: ctest --test-dir build-linux --output-on-failure
@@ -30,9 +31,14 @@ jobs:
       - name: Smoke test
         run: ./build-linux/bin/TitanMonitorCLI --version
 
+      - name: Package and validate installation
+        run: |
+          bash Installer/Linux/make-deb.sh build-linux/bin 0.2.0 build-linux/titan-monitor_0.2.0_amd64.deb
+          bash Tests/LinuxPackage.sh build-linux/titan-monitor_0.2.0_amd64.deb
+
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: titan-monitor-linux-x64
-          path: build-linux/bin/TitanMonitorCLI
+          path: build-linux/titan-monitor_0.2.0_amd64.deb
           if-no-files-found: error

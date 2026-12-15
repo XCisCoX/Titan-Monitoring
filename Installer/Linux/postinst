@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if ! getent group titan-monitor >/dev/null; then addgroup --system titan-monitor >/dev/null; fi
+    # Grant the invoking sudo account whole-system monitoring and opt-in packet access.
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
+        uid=$(id -u "$SUDO_USER")
+        if [ "$uid" -ge 1000 ]; then adduser "$SUDO_USER" titan-monitor >/dev/null; fi
+    fi
+    deb-systemd-helper unmask titan-monitor.service >/dev/null || true
+    deb-systemd-helper enable titan-monitor.service >/dev/null || true
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        deb-systemd-invoke restart titan-monitor.service || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q || true; fi
+    if command -v update-mime-database >/dev/null 2>&1; then update-mime-database /usr/share/mime >/dev/null || true; fi
+fi

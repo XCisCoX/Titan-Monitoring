@@ -1,5 +1,5 @@
 #include "ReportData.hpp"
-#include "SDK/TitanInstrumentation.hpp"
+#include "Shared/InstrumentationProvider.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -7,6 +7,7 @@
 #include <string_view>
 #include <sstream>
 #include <iomanip>
+#include <cstring>
 
 namespace titan::dashboard {
 namespace {
@@ -18,7 +19,7 @@ double value(std::uint64_t bits) {
     const auto number = std::bit_cast<double>(bits);
     return std::isfinite(number) ? number : report_missing;
 }
-bool provider(const GUID& guid) { return guid == instrumentation::provider; }
+bool provider(const GUID& guid) { return std::memcmp(&guid, &instrumentation::provider, sizeof(GUID)) == 0; }
 Event base(std::uint16_t id, std::int64_t raw, unsigned categories) {
     Event event; event.kind = Kind::custom; event.provider = instrumentation::provider;
     event.id = id; event.raw = raw; event.source_flags = categories;
@@ -116,6 +117,7 @@ void ReportBuilder::consume(const Event& event) {
             if (event.source_sequence) app.creation = event.source_sequence;
             app.first_observed = event.related_raw; app.parent = event.peer; app.threads = static_cast<std::uint32_t>(event.value);
             app.name = text[1]; app.path = text[2]; app.role = text[3]; app.ended = false; app.dashboard_samples = true;
+            if (event.rundown) app.thread_details.clear();
             point(app, {event.seconds, value(event.frames[0]), value(event.frames[1]), value(event.frames[2]),
                 value(event.frames[3]), value(event.frames[4]), value(event.frames[5]), value(event.frames[6]),
                 value(event.frames[7]), value(event.frames[8])});

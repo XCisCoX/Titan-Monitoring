@@ -8,6 +8,8 @@
 #include <climits>
 #else
 #include <filesystem>
+#include <codecvt>
+#include <locale>
 #endif
 
 namespace titan {
@@ -21,7 +23,21 @@ inline std::string utf8(std::wstring_view input) {
     WideCharToMultiByte(CP_UTF8, 0, input.data(), length, result.data(), size, nullptr, nullptr);
     return result;
 #else
-    return std::filesystem::path(std::wstring(input)).string();
+    return std::wstring_convert<std::codecvt_utf8<wchar_t>>{}.to_bytes(input.data(), input.data() + input.size());
+#endif
+}
+
+inline std::wstring widen_utf8(std::string_view input) {
+#ifdef _WIN32
+    if (input.empty() || input.size() > INT_MAX) return {};
+    const auto length = static_cast<int>(input.size());
+    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), length, nullptr, 0);
+    if (!size) return {};
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), length, result.data(), size);
+    return result;
+#else
+    return std::wstring_convert<std::codecvt_utf8<wchar_t>>{}.from_bytes(input.data(), input.data() + input.size());
 #endif
 }
 

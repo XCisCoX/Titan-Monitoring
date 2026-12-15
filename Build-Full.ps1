@@ -91,17 +91,35 @@ function Find-Application([string] $Name, [string[]] $Fallback = @(), [switch] $
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
     New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
-    "`n>>> $Executable $($Arguments -join ' ')" | Add-Content -LiteralPath $buildLog
-    & $Executable @Arguments 2>&1 | Tee-Object -FilePath $buildLog -Append | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        "`nFAILED with exit code $LASTEXITCODE" | Add-Content -LiteralPath $buildLog
-        throw "$Executable failed with exit code $LASTEXITCODE."
+    $writer = [IO.StreamWriter]::new($buildLog, $true, [Text.UTF8Encoding]::new($false))
+    $previousPreference = $ErrorActionPreference
+    try {
+        $writer.WriteLine("`n>>> $Executable $($Arguments -join ' ')")
+        $writer.AutoFlush = $true
+        # Windows PowerShell otherwise turns native stderr into a terminating
+        # exception before we can record the command's actual exit status.
+        $ErrorActionPreference = 'Continue'
+        & $Executable @Arguments 2>&1 | ForEach-Object {
+            $writer.WriteLine($_.ToString())
+            Write-Host $_
+        }
+        $nativeExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+        $writer.Dispose()
+    }
+    if ($nativeExitCode -ne 0) {
+        "`nFAILED with exit code $nativeExitCode" | Add-Content -LiteralPath $buildLog -Encoding UTF8
+        throw "$Executable failed with exit code $nativeExitCode."
     }
 }
 
 if (-not $PSCmdlet.ShouldProcess($repo, "Build and test TITAN, test-sign both drivers, generate installer (cleanup: $CleanUnused)")) {
     return
 }
+
+New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
+Set-Content -LiteralPath $buildLog -Value '' -Encoding UTF8
 
 # Resolve prerequisites before compiling or creating signing certificates.
 $cmake = Find-Application 'cmake.exe'
@@ -134,7 +152,7 @@ if (-not (Get-Command New-SelfSignedCertificate -ErrorAction SilentlyContinue)) 
     throw 'The Windows PKI module (New-SelfSignedCertificate) is required for test signing.'
 }
 
-$configure = @('-S', $repo, '-DTITAN_BUILD_DASHBOARD=ON', '-DBUILD_TESTING=ON')
+$configure = @('-S', $repo, '-DTITAN_BUILD_DASHBOARD=ON', '-DBUILD_TESTING=ON', "-DTITAN_VERSION=$Version")
 if ($Toolchain -eq 'VisualStudio') {
     if (-not $msbuildPath) { throw 'MSBuild with the C++ toolset and WDK is required.' }
     $build = Assert-WorkspacePath (Join-Path $outputRoot "cmake-vs-$Configuration")
