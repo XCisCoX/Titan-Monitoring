@@ -183,9 +183,15 @@ private:
             }
             auto process = names_.find(event.pid);
             if (process != names_.end() && process->second.first > event.raw) process = names_.end();
+            // Transport events describe the local socket, so a loopback peer is
+            // visible here while physical interface counters never see it.
+            const auto is_loopback = [](std::string_view endpoints) {
+                return endpoints.find("127.") != std::string_view::npos ||
+                    endpoints.find("::1") != std::string_view::npos;
+            };
             network_.push_back(NetworkPoint{event.seconds, event.raw, event.pid,
                 process == names_.end() ? 0 : process->second.first, event.value,
-                event.opcode == 11 || event.opcode == 27,
+                event.opcode == 11 || event.opcode == 27, is_loopback(event.name),
                 process == names_.end() ? std::string{} : process->second.second, event.name});
         }
     }

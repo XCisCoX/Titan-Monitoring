@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -16,6 +17,17 @@ std::optional<std::wstring> choose_file(HWND owner, FileDialog purpose);
 std::wstring windows_error(DWORD error);
 DWORD run_elevated_dashboard_action(const std::wstring& arguments, DWORD& action_status);
 void set_theme(HWND window, bool dark);
+
+struct UiFrameStats {
+    double build_ms{};
+    double interval_ms{};
+    double frames_per_second{};
+    std::uint64_t rendered_frames{};
+    bool available{};
+};
+// Diagnostic output is optional. Read frame statistics from the UI thread.
+void configure_metrics(std::wstring path);
+UiFrameStats ui_frame_stats() noexcept;
 
 int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)>& frame,
                std::chrono::milliseconds smoke_duration);

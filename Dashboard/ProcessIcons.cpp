@@ -1,4 +1,5 @@
 #include "ProcessIcons.hpp"
+#include "Dashboard/ProcessIconPath.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -30,28 +31,8 @@ constexpr std::size_t job_limit = 48;
 constexpr int icon_size = 32;
 using Pixels = std::array<std::uint32_t, icon_size * icon_size>;
 
-bool valid_executable_path(std::wstring_view path) noexcept {
-    constexpr std::wstring_view suffix = L".exe";
-    if (path.size() < 7 || path.size() >= 32767 || path[1] != L':' || path[2] != L'\\' ||
-        path.find_first_of(L":/?*\r\n", 3) != std::wstring_view::npos ||
-        path.find(L'\0') != std::wstring_view::npos) {
-        return false;
-    }
-    return CompareStringOrdinal(path.data() + path.size() - suffix.size(),
-        static_cast<int>(suffix.size()), suffix.data(), static_cast<int>(suffix.size()), TRUE) == CSTR_EQUAL;
-}
-
-std::optional<Pixels> extract(const std::wstring& path) {
-    wchar_t root[]{path[0], L':', L'\\', L'\0'};
-    if (GetDriveTypeW(root) != DRIVE_FIXED) {
-        return std::nullopt;
-    }
-    HICON handle{};
-    const auto count = ExtractIconExW(path.c_str(), 0, &handle, nullptr, 1);
-    const std::unique_ptr<std::remove_pointer_t<HICON>, decltype(&DestroyIcon)> icon(handle, DestroyIcon);
-    if (count != 1 || !icon) {
-        return std::nullopt;
-    }
+std::optional<Pixels> rasterize(HICON icon) {
+    if (!icon) return std::nullopt;
     const std::unique_ptr<std::remove_pointer_t<HDC>, decltype(&DeleteDC)>
         dc(CreateCompatibleDC(nullptr), DeleteDC);
     if (!dc) {
@@ -79,11 +60,11 @@ std::optional<Pixels> extract(const std::wstring& path) {
     const auto pixels = static_cast<std::uint32_t*>(memory);
     Pixels black{};
     std::fill_n(pixels, black.size(), 0xFF000000UL);
-    const auto drawn_black = DrawIconEx(dc.get(), 0, 0, icon.get(), icon_size, icon_size, 0, nullptr, DI_NORMAL);
+    const auto drawn_black = DrawIconEx(dc.get(), 0, 0, icon, icon_size, icon_size, 0, nullptr, DI_NORMAL);
     GdiFlush();
     std::copy_n(pixels, black.size(), black.data());
     std::fill_n(pixels, black.size(), 0xFFFFFFFFUL);
-    const auto drawn_white = DrawIconEx(dc.get(), 0, 0, icon.get(), icon_size, icon_size, 0, nullptr, DI_NORMAL);
+    const auto drawn_white = DrawIconEx(dc.get(), 0, 0, icon, icon_size, icon_size, 0, nullptr, DI_NORMAL);
     GdiFlush();
     SelectObject(dc.get(), previous);
     if (!drawn_black || !drawn_white) {
@@ -114,6 +95,25 @@ std::optional<Pixels> extract(const std::wstring& path) {
                    (straight(blue) << 16) | (straight(green) << 8) | straight(red);
     }
     return visible ? std::optional<Pixels>(black) : std::nullopt;
+}
+
+std::optional<Pixels> extract(std::wstring_view source) {
+    const auto path=detail::normalize_process_icon_path(source);
+    if(!path)return std::nullopt;
+    const wchar_t root[]{(*path)[0],L':',L'\\',L'\0'};
+    if(GetDriveTypeW(root)!=DRIVE_FIXED)return std::nullopt;
+    HICON handle{};
+    const auto count=ExtractIconExW(path->c_str(),0,&handle,nullptr,1);
+    const std::unique_ptr<std::remove_pointer_t<HICON>,decltype(&DestroyIcon)> icon(handle,DestroyIcon);
+    return count==1?rasterize(icon.get()):std::nullopt;
+}
+
+std::optional<Pixels> application_fallback() {
+    SHSTOCKICONINFO info{};
+    info.cbSize=sizeof(info);
+    if(FAILED(SHGetStockIconInfo(SIID_APPLICATION,SHGSI_ICON|SHGSI_LARGEICON,&info)))return std::nullopt;
+    const std::unique_ptr<std::remove_pointer_t<HICON>,decltype(&DestroyIcon)> icon(info.hIcon,DestroyIcon);
+    return rasterize(icon.get());
 }
 
 ComPtr<ID3D11ShaderResourceView> make_texture(ID3D11Device* device, const Pixels& pixels) {
@@ -163,7 +163,9 @@ struct ProcessIcons::State {
         : device(source), worker([this](std::stop_token stop) { load(stop); }) {}
 
     void load(std::stop_token stop) {
+        auto fallback=application_fallback();
         std::unique_lock lock(mutex);
+        results.push_back({{},std::move(fallback)});
         while (available.wait(lock, stop, [&] { return !jobs.empty(); }) && !stop.stop_requested()) {
             auto path = std::move(jobs.front());
             jobs.pop_front();
@@ -185,6 +187,10 @@ struct ProcessIcons::State {
                 complete.swap(results);
             }
             for (auto& result : complete) {
+                if(result.path.empty()){
+                    if(result.pixels)fallback=make_texture(device.Get(),*result.pixels);
+                    continue;
+                }
                 --in_flight;
                 if (auto it = cache.find(result.path); it != cache.end()) {
                     if (result.pixels) {
@@ -194,7 +200,7 @@ struct ProcessIcons::State {
                 }
             }
         }
-        if (!valid_executable_path(path)) {
+        if (!detail::process_icon_path_candidate(path)) {
             return {};
         }
         std::wstring key(path);
@@ -229,6 +235,7 @@ struct ProcessIcons::State {
     }
 
     ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11ShaderResourceView> fallback;
     std::unordered_map<std::wstring, Entry> cache;
     std::vector<ComPtr<ID3D11ShaderResourceView>> retired;
     std::uint64_t sequence{};
@@ -246,12 +253,16 @@ ProcessIcons::ProcessIcons(ID3D11Device* device)
 
 ProcessIcons::~ProcessIcons() = default;
 
-void ProcessIcons::draw(std::wstring_view path) {
+bool ProcessIcons::draw(std::wstring_view path) {
     const auto size = ImGui::GetTextLineHeight();
     if (auto view = state_ ? state_->lookup(path) : nullptr) {
         ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(view.Get())), ImVec2(size, size));
+        return true;
     } else {
-        draw_fallback(size);
+        if(state_&&state_->fallback){
+            ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(state_->fallback.Get())),ImVec2(size,size));
+        }else draw_fallback(size);
+        return false;
     }
 }
 

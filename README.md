@@ -1,262 +1,242 @@
-# Titan Monitor
+<p align="center">
+  <img src="Documentation/Images/titan-monitor-banner.png" alt="Titan Monitor — a blue-armored Titan overlooking a system observability dashboard" width="100%">
+</p>
 
-**A native Windows observability console for processes, drivers, network flows, and ETW traces.**
+<h1 align="center">TITAN MONITOR</h1>
 
-Titan Monitor is an x64 desktop application for understanding what a Windows system is doing in real time — and for investigating what happened after the fact. It combines a Direct3D 11 dashboard, a LocalSystem telemetry service, an optional kernel driver, Windows Filtering Platform (WFP) packet observation, and native ETW/ETL analysis in one place.
+<p align="center"><strong>See the load. Find the process. Follow the evidence.</strong></p>
 
-> **Name:** the product is **Titan Monitor**. Some binary, service, and installer identifiers retain the historical `TITAN` prefix for compatibility with existing installations.
+<p align="center">
+  Native Windows system observability, from live resource usage to kernel events.<br>
+  Portable archive analysis on Linux.
+</p>
 
-## Contents
+<p align="center">
+  <a href="https://github.com/XCisCoX/Titan-Monitoring/releases/latest"><img src="https://img.shields.io/github/v/release/XCisCoX/Titan-Monitoring?style=flat-square&color=168cff&label=latest%20release" alt="Latest release"></a>
+  <a href="https://github.com/XCisCoX/Titan-Monitoring/actions/workflows/windows.yml"><img src="https://github.com/XCisCoX/Titan-Monitoring/actions/workflows/windows.yml/badge.svg" alt="Windows build"></a>
+  <a href="https://github.com/XCisCoX/Titan-Monitoring/actions/workflows/linux.yml"><img src="https://github.com/XCisCoX/Titan-Monitoring/actions/workflows/linux.yml/badge.svg" alt="Linux build"></a>
+  <img src="https://img.shields.io/badge/C%2B%2B-23-29bdff?style=flat-square" alt="C++23">
+</p>
 
-- [What Titan Monitor gives you](#what-titan-monitor-gives-you)
-- [Architecture at a glance](#architecture-at-a-glance)
-- [Requirements](#requirements)
-- [Quick start](#quick-start)
-- [Build everything](#build-everything)
-- [Using Titan Monitor](#using-titan-monitor)
-- [Security model](#security-model)
-- [Project layout](#project-layout)
-- [Limitations](#limitations)
-- [Documentation](#documentation)
-
-![Titan Monitor live packet inspection](Documentation/Images/titan-wfp-live.png)
-
-*Live WFP inspection of a controlled TCP and UDP workload. The selected packet is shown as raw bytes and decoded payload text.*
+<p align="center">
+  <a href="https://github.com/XCisCoX/Titan-Monitoring/releases/latest"><strong>Download the latest release</strong></a>
+  &nbsp; · &nbsp; <a href="#inside-titan">See the app</a>
+  &nbsp; · &nbsp; <a href="#quick-start">Get started</a>
+  &nbsp; · &nbsp; <a href="BUILD.md">Build from source</a>
+  &nbsp; · &nbsp; <a href="https://github.com/XCisCoX/Titan-Monitoring/issues">Report an issue</a>
+</p>
 
 ---
 
-## What Titan Monitor gives you
+## From a CPU spike to the process behind it
 
-| Area | What you get |
+A system slows down. Memory climbs. A process starts talking to an unfamiliar endpoint. A driver appears in the hot path.
+
+**Titan Monitor brings those investigations into one workspace.** Watch CPU, memory, disk and network activity, identify the applications involved, and move into process details, driver samples, packets or a recorded timeline. Keep the evidence in ETL or `.titan` archives and return to it later.
+
+The Windows desktop is built with **C++23, Win32, Direct3D 11, Dear ImGui and ImPlot**. Virtualized tables, bounded histories and background collection keep the interface focused on the work. The Linux package brings the portable archive/replay core to the command line.
+
+## What you can investigate
+
+| Workspace | What it gives you |
 | --- | --- |
-| **Performance** | Live CPU, physical memory, disk throughput, and network activity, with per-process overlays and history. |
-| **Process activity** | Driver-backed process and thread snapshots: PID, parent, image path, creation time, protection, threads, handles, CPU time, working set, private/virtual bytes, and I/O counters. Sort, search, group, watch, and inspect without polling Toolhelp. |
-| **Process actions** | Terminate, suspend, and resume from the UI. Protected-process unprotect-and-terminate is handled by the kernel driver through an administrator-only control path. |
-| **Network activity** | TCP/UDP activity grouped by application and endpoint, with per-process receive/send rates and a live packet inspector. |
-| **Live packets** | WFP observations for a selected process: endpoints, direction, indicated/captured lengths, raw bytes, payload text, TCP/TLS view, drops, truncation, and copy failures. |
-| **Drivers** | Observed kernel modules, sampled CPU share, image-relative hotspots, and DPC/ISR attribution where the trace provides it. |
-| **Trace** | Live ETW sessions and recorded ETL replay: timeline, execution tracks, event details, stack evidence, loss counters, filters, and export. |
-| **CLI and archives** | `TitanCLI` for capture, replay, JSON/CSV/Perfetto export, and compressed `.titan` archives backed by SQLite and Zstandard. |
+| **Overview** | Live CPU, physical memory, disk and adapter throughput; colored history charts; top resource consumers; collector state. |
+| **Processes** | Application icons, subprocess groups, sortable resource readings, search, multi-selection, watches, process details and per-thread CPU. |
+| **Network** | Observed TCP/UDP transfers grouped by application and endpoint, receive/send rates and a path into process-scoped packet inspection. |
+| **Kernel drivers** | Observed kernel images, sampled CPU attribution, image-relative hotspots and DPC/ISR evidence where the trace provides it. |
+| **Live timeline** | ETW sessions and recorded investigations, event density, execution tracks, filters, event details, stacks and collection-loss information. |
+| **Packet inspection** | Live WFP observations and local PCAP/PCAPNG analysis, endpoints, payload text, raw bytes and supported TCP/TLS record inspection. |
+| **Recordings and export** | Native ETL, compressed `.titan` archives, and CLI export to JSON, CSV and Perfetto. |
+| **Workspace controls** | Dark and light appearance, three information densities, collapsible navigation, resizable tables and a keyboard command palette. |
 
-Titan Monitor is built for engineering and incident-response workflows where Task Manager is too shallow and a full kernel debugger is too heavy.
+## Inside Titan
 
----
+### The whole machine at a glance
 
-## Architecture at a glance
+![Titan Monitor overview with cyan CPU and violet memory charts, resource cards and top processes](Documentation/Images/titan-overview.png)
 
-```text
-┌──────────────────────────────────────────────────────────────┐
-│ Titan Monitor dashboard (Win32 + Direct3D 11 + ImGui/ImPlot) │
-│  render, search, select, confirm, export                     │
-└───────────────┬───────────────────────────────┬──────────────┘
-                │ read-only snapshots           │ admin actions
-                ▼                               ▼
-       \\.\TitanQuery                    \\.\TitanControl
-       process/thread/network            terminate / suspend /
-       snapshots                         resume / unprotect
-                │                               │
-                └──────────────┬────────────────┘
-                               ▼
-                 TitanMonitor.sys (kernel driver)
-                 EPROCESS snapshots · thread state · WFP counters
-                               │
-                ┌──────────────┴──────────────┐
-                ▼                             ▼
-        LocalSystem service             ETW / ETL pipeline
-        WFP packet broker               trace decode + correlation
-        live feed + recordings          storage + archive
-```
+### Recognize the application. Then investigate it.
 
-- **The driver owns the privileged work.** Process/thread snapshots, per-process CPU/disk/network counters, and process/thread actions are implemented in kernel mode.
-- **The query device is read-only by design.** `\\.\TitanQuery` exposes snapshot IOCTLs to normal users so the process table works without elevation. It rejects action requests.
-- **The control device is administrator-only.** `\\.\TitanControl` performs terminate, suspend, resume, and protected-process unprotect. The dashboard requests UAC elevation when the action needs it.
-- **The service owns live capture.** It runs as LocalSystem, brokers WFP requests over a local named pipe, records ETW, and never exposes a command channel to the dashboard.
+![Titan Monitor process workspace with executable icons, subprocess groups and resource readings](Documentation/Images/titan-processes.png)
 
-More detail: [Architecture](ARCHITECTURE.md) · [Driver design](DRIVER_DESIGN.md) · [Event protocol](EVENT_PROTOCOL.md) · [Security](SECURITY.md).
+*These are actual Windows captures of the current development UI. The banner is product artwork. Packaged releases reflect their tagged source version.*
 
----
+## Download
 
-## Requirements
+**[Get Titan Monitor from GitHub Releases →](https://github.com/XCisCoX/Titan-Monitoring/releases/latest)**
 
-### Windows (full application)
+| Platform | Choose this asset | Available experience |
+| --- | --- | --- |
+| **Windows x64** | `TitanMonitor-Setup-x64-…-TestSigned.exe` | Desktop dashboard, collector service, CLI and test-signed kernel driver. |
+| **Linux x64 / Debian or Ubuntu** | `titan-monitor_…_amd64.deb` | Portable `.titan` archive/replay CLI. |
+| **Build it yourself** | [Source and build guide](BUILD.md) | Build the Windows application or Linux archive core with CMake. |
 
-- Windows 10 x64 (1903 or later) or Windows 11 x64.
-- Administrator rights to install the service and driver.
-- For development builds: Visual Studio 2022 with the C++ toolset, CMake 3.25+, and the Windows Driver Kit (WDK). A portable MSVC/SDK/WDK toolchain is also supported by the build script.
-- NSIS, SignTool, and Inf2Cat for the packaged test-signed installer.
-
-The kernel driver is **test-signed** in development builds. Enable test signing in an isolated VM, or use a properly signed production package. Do not deploy the test-signed driver on a production machine.
-
-### Linux (portable archive core)
-
-Titan Monitor builds a Linux x64 **archive/replay CLI**. The dashboard, service, ETW collector, WFP capture, and kernel driver are Windows-only and are excluded by the platform guard, not stubbed.
-
-```bash
-sudo apt install cmake ninja-build g++ libsqlite3-0
-cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-linux --parallel
-ctest --test-dir build-linux --output-on-failure
-./build-linux/bin/TitanMonitorCLI --version
-./build-linux/bin/TitanMonitorCLI --archive-input capture.titan --stats
-```
-
-Linux needs a runtime `libsqlite3.so.0` (the CLI loads it dynamically) and a C++23 compiler. The Linux target is intentionally headless; it does not pretend to provide kernel telemetry.
-
----
+**Windows development packages use a test-signed driver.** Follow the [Windows setup guide](Installer/README.md) in an isolated test VM for driver-backed monitoring. Offline recording analysis works without installing the collector or kernel driver.
 
 ## Quick start
 
-### Install the packaged build
+### Windows desktop
 
-1. Run `TITAN-Setup-x64-TestSigned.exe` from `build-full/latest.json` / `build-full/releases/<run-id>/`.
-2. Approve the UAC prompt.
-3. Start the installed dashboard.
-4. Open **Process activity** for the driver-backed process table.
-5. Open **Network activity** → right-click an application → **Live packets...** for WFP inspection.
+1. Download the Windows setup asset from [Releases](https://github.com/XCisCoX/Titan-Monitoring/releases/latest).
+2. Follow the [setup guide](Installer/README.md) to install the dashboard and the components needed for your workflow. Installing the service and driver requires administrator rights.
+3. Launch Titan Monitor and open **Overview** for system counters, **Processes** for applications, or **Live timeline** to open a recording.
 
-The installer places the dashboard under `Program Files`, registers the LocalSystem service, installs the test-signed driver package, and starts both components.
+**Your first investigation:**
 
-### Run from a build tree
+1. Find a resource spike in **Overview**.
+2. Open **Processes**, sort by CPU or memory, and expand the application's subprocess group.
+3. Open its details or add it to a **Watch** to compare its history with system activity.
+4. Use **Network** to inspect observed endpoints, or open **Live packets** for a bounded capture of new connections from that process.
+5. Save a recording when you need to investigate the same interval again.
+
+To try recorded analysis from a source build:
 
 ```powershell
+.\build-vs\bin\Release\TitanDashboard.exe --open Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl
+```
+
+### Linux archive analysis
+
+Download the Debian package, then install and inspect a recording:
+
+```bash
+sudo apt install ./titan-monitor_*_amd64.deb
+TitanMonitorCLI --version
+TitanMonitorCLI --archive-input capture.titan --stats
+```
+
+The platform split is intentional: the Windows package provides live desktop monitoring; the Linux package provides portable archive analysis.
+
+## Follow the evidence
+
+### Watch a process across resources
+
+Add a process or subprocess group to a watch, then compare CPU, memory, I/O or observed network activity. Watches retain process-instance identity, and group watches can include children that start while the group is running.
+
+### Go below the process list
+
+Open a process investigation for thread readings and resource history. Move into the driver workspace for sampled execution attribution, or open the timeline for the events and stacks supporting an investigation.
+
+### Inspect network activity in context
+
+Start a live capture to populate application traffic. A process-scoped WFP capture observes **new flows established after capture starts** and exposes payload text and raw bytes where available. Packet inspection also opens saved PCAP/PCAPNG files. Supported TLS inspection uses session secrets supplied by the application.
+
+Read the [packet and TLS guide](BUILD.md#packets-and-tls) for source requirements, supported ciphers and capture limits.
+
+### Keep a recording you can revisit
+
+Native ETL preserves trace evidence. The `.titan` format adds bounded compressed records and SQLite indexes for retained investigations. Use the CLI to inspect or export a capture:
+
+```powershell
+# Inspect the bundled ETL sample.
+.\build-vs\bin\Release\TitanCLI.exe --input Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl --stats
+
+# Create a bounded compressed archive from an ETL recording.
+.\build-vs\bin\Release\TitanCLI.exe --input capture.etl --archive capture.titan --max-mb 256 --circular
+
+# Export a recording for a Perfetto investigation.
+.\build-vs\bin\Release\TitanCLI.exe --input capture.etl --format perfetto > timeline.json
+```
+
+## Built to explain its readings
+
+Useful monitoring needs context as well as numbers.
+
+- **Source visibility.** System counters, driver snapshots, ETW events and WFP observations have different coverage. Titan labels unavailable readings and reports collection loss.
+- **Stable identity.** Process investigations and actions use creation time alongside the PID to distinguish process instances.
+- **Clear measurement boundaries.** Driver CPU attribution is sampled. Physical-adapter counters and process transport activity can differ, especially for loopback or tunnelled traffic.
+- **Visible capture limits.** Packet views report drops and truncation. Missing observations remain unavailable or appear as gaps.
+
+See the [capability matrix](Documentation/DriverCapabilityMatrix.md), [limitations](LIMITATIONS.md) and [security notes](SECURITY.md) for the details behind each workflow. Process-control operations require appropriate permissions; experimental protected-process changes can affect system stability.
+
+## Build from source
+
+### Windows
+
+Use an x64 C++23 toolchain, CMake 3.25+ and Visual Studio 2022 with the C++ workload:
+
+```powershell
+git clone https://github.com/XCisCoX/Titan-Monitoring.git
+cd Titan-Monitoring
 cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64
 cmake --build build-vs --config Release --parallel
 ctest --test-dir build-vs -C Release --output-on-failure
-
-.\build-vs\bin\Release\TitanDashboard.exe --open Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl
-.\build-vs\bin\Release\TitanCLI.exe --input Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl --stats
+.\build-vs\bin\Release\TitanDashboard.exe
 ```
 
-Offline replay needs no service and no elevation. Live process and packet data require the installed service and driver.
-
----
-
-## Build everything
-
-The root build script produces the complete test-signed package, including the dashboard, service, CLI, benchmarks, validation tools, driver, catalog, and installer.
+The complete installer build also needs the Windows Driver Kit, signing tools and NSIS:
 
 ```powershell
-.\Build-Full.ps1 -CleanUnused
+.\Build-Full.ps1
 ```
 
-Useful options:
+Build outputs and installer paths are recorded in `build-full/latest.json`. For portable toolchains, individual components and deployment instructions, see [BUILD.md](BUILD.md).
 
-```powershell
-.\Build-Full.ps1 -Toolchain Portable -Jobs 8
-.\Build-Full.ps1 -Toolchain VisualStudio -Configuration Release
-.\Build-Full.ps1 -WhatIf
+### Linux
+
+With a C++23 compiler, CMake, Ninja and SQLite installed:
+
+```bash
+git clone https://github.com/XCisCoX/Titan-Monitoring.git
+cd Titan-Monitoring
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux --parallel
+ctest --test-dir build-linux --output-on-failure
+./build-linux/bin/TitanMonitorCLI --archive-input capture.titan --stats
 ```
 
-Results are written to `build-full/releases/<timestamp>-<id>/`. The latest run, certificate thumbprint, and installer SHA-256 are recorded in `build-full/latest.json`.
+The build fetches pinned Dear ImGui, ImPlot and Zstandard sources where required. The dashboard uses native Windows rendering; the portable archive core builds separately on Linux.
 
-The script runs CTest before packaging. Current validation covers the driver ABI, ETW replay, archive round-trip, TLS, and process-action boundaries.
+## Keyboard shortcuts
 
-For detailed build, driver deployment, and test-signing instructions, see [BUILD.md](BUILD.md) and the [Windows setup guide](Installer/README.md).
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+K` | Open the command palette. |
+| `Ctrl+F` | Search processes. |
+| `Ctrl+O` | Open a recording. |
+| `Ctrl+1` through `Ctrl+5` | Switch between primary workspaces. |
+| `Tab` / `Shift+Tab` | Move between controls. |
+| `Enter` / `Space` | Activate the focused control. |
 
----
-
-## Using Titan Monitor
-
-### Process activity
-
-The process table is populated from the kernel driver, not from Toolhelp or per-process `OpenProcess` calls. That gives a consistent view of process identity (PID + creation time), protection state, thread/handle counts, memory, CPU time, and I/O counters.
-
-- Sort by CPU, memory, PID, threads, process I/O, or network.
-- Search by name, role, or PID.
-- Enable **Group subprocesses** to fold related processes into one row.
-- Select rows for batch actions, or right-click for **Watch**, **Network**, **Live packets**, and process actions.
-- Open a process to see its history and per-thread CPU.
-
-A process action is committed against the captured identity, not just the PID. If the target exits or the PID is reused, Titan Monitor reports the change instead of acting on the wrong process.
-
-### Process actions and protection
-
-All process and thread actions go through the administrator-only driver control path. The dashboard requests elevation when the current token cannot open the control device. Protected-process actions additionally require the driver’s unprotect step.
-
-Protected-process modification uses undocumented `EPROCESS` fields. On Windows 10 18362 and later, PatchGuard may bugcheck after a protected process is changed. Use this capability only in an isolated test VM with a kernel debugger or PatchGuard disabled, exactly as with PPLKiller. It is not a production-safe security bypass.
-
-### Live packet inspection
-
-1. Select an application in **Process activity** or **Network activity**.
-2. Choose **Live packets...**.
-3. Press **Start WFP capture**.
-4. Open a **new TCP or UDP connection** in the selected application.
-5. Select an observation to inspect payload text, raw bytes, or the TCP/TLS view.
-
-WFP capture is scoped to the selected process and the active console session. It reports new flows attributed after capture starts; connections that were already open before capture are not reconstructed from the WFP flow table. The inspector shows drops, truncation, and byte-copy failures so a partial capture is visible rather than silently presented as complete.
-
-### Drivers
-
-The Drivers view shows observed kernel images and their sampled CPU share, image-relative hotspots, and attributed DPC/ISR time where the trace provides it. Driver stop requests use the Service Control Manager and the current token’s service rights; Windows makes the final unload decision.
-
-### Trace and storage
-
-Titan Monitor can consume live ETW or open an ETL/`.titan` archive. The trace view includes:
-
-- execution tracks and timeline selection;
-- event detail and stack evidence;
-- provider/process filters;
-- loss and data-quality indicators;
-- CSV, JSON, Perfetto, and archive export through the CLI.
-
-The `.titan` archive keeps native ETL as the full-fidelity source and adds bounded, Zstandard-compressed normalized chunks with SQLite indexes. See [BUILD.md](BUILD.md#packets-and-tls) and [ARCHITECTURE.md](ARCHITECTURE.md).
-
----
-
-## Security model
-
-Titan Monitor is an observability tool with privileged controls, not a transparent user-mode monitor.
-
-- **Read path:** `\\.\TitanQuery` accepts snapshot requests. It does not expose action IOCTLs.
-- **Action path:** `\\.\TitanControl` is restricted to SYSTEM and Administrators. It performs process/thread actions and protected-process changes.
-- **Live capture:** the LocalSystem service accepts one bounded WFP request per connection, verifies the server PID, and checks the target session, SID, integrity, and creation time.
-- **No command channel from the service to the dashboard.** The service sends packet observations and trace data; it does not accept process-control commands over the live feed.
-- **Test signing is not production security.** The development driver and installer are test-signed. A production deployment needs a trusted signing chain and a review of Code Integrity/HVCI policy.
-
-See [SECURITY.md](SECURITY.md) for the detailed trust boundaries.
-
----
-
-## Project layout
+## Under the hood
 
 ```text
-Dashboard/          Win32/D3D11/ImGui dashboard, process table, packet inspector
-Driver/Core/        TitanMonitor.sys, process snapshots/actions, WFP counters
-Driver/Callbacks/   Process, thread, image, and registry notifications
-Service/            LocalSystem service, live feed, WFP packet broker
-Collector/          ETW capture, decoding, symbols, live feed
-CorrelationEngine/  Scheduling, module tracking, driver profiling
-StorageEngine/      ETL and .titan archive storage
-Tools/              TitanCLI and TitanCollector
-Tests/              Unit, ABI, replay, TLS, and live smoke tests
-Installer/          Driver/service installation and packaging scripts
-Platform/Linux/    Portable archive/replay CLI for Linux
-Documentation/      Architecture, protocol, security, and validation notes
+Windows dashboard · Win32 / Direct3D 11 / ImGui / ImPlot
+    ├── System counters and driver-backed process snapshots
+    ├── Collector service → ETW events and WFP observations
+    └── Recorded investigations → ETL / .titan archives
+
+Shared archive core · SQLite indexes / Zstandard compression
+    ├── Windows capture and export tools
+    └── Linux archive/replay CLI
 ```
 
----
-
-## Limitations
-
-- WFP capture observes **new flows** attributed after capture starts. Existing connections need a separate tuple-seeding implementation.
-- Live ETW and WFP coverage depend on Windows providers, driver availability, and the privileges of the caller.
-- Some driver metrics are sampled or reconstructed; the capability matrix records the provenance and confidence.
-- The development package is test-signed. Production use requires a trusted signature and deployment review.
-- Protected-process unprotect is undocumented kernel behavior and can trigger PatchGuard.
-
-See [LIMITATIONS.md](LIMITATIONS.md) and the [driver capability matrix](Documentation/DriverCapabilityMatrix.md) before relying on a metric in an investigation.
-
----
+| Code | Responsibility |
+| --- | --- |
+| [`Dashboard/`](Dashboard/) | Desktop UI, charts, process investigations, driver views and packet inspection. |
+| [`Driver/`](Driver/) | Windows kernel telemetry, snapshots and privileged control paths. |
+| [`Service/`](Service/) | Collector lifetime, live feed and packet broker. |
+| [`Collector/`](Collector/) | ETW capture, decoding and symbol support. |
+| [`CorrelationEngine/`](CorrelationEngine/) | Scheduling, module tracking and driver attribution. |
+| [`StorageEngine/`](StorageEngine/) | Compressed archives and indexes. |
+| [`Platform/Linux/`](Platform/Linux/) | Portable archive CLI. |
+| [`Tests/`](Tests/) | Core, protocol, replay, process, icon and TLS regression checks. |
 
 ## Documentation
 
-- [Build and run](BUILD.md)
-- [Architecture](ARCHITECTURE.md)
-- [Driver design](DRIVER_DESIGN.md)
-- [Security and deployment](SECURITY.md)
-- [Event protocol](EVENT_PROTOCOL.md)
-- [Driver profiling guide](Documentation/DriverProfiling.md)
-- [Capabilities](CAPABILITIES.md)
-- [Limitations](LIMITATIONS.md)
-- [Test report](TEST_REPORT.md)
-- [Windows setup](Installer/README.md)
+| Start here | Go deeper |
+| --- | --- |
+| [Build and run](BUILD.md) | [Architecture](ARCHITECTURE.md) |
+| [Windows setup](Installer/README.md) | [Driver design](DRIVER_DESIGN.md) |
+| [Driver profiling](Documentation/DriverProfiling.md) | [Event protocol](EVENT_PROTOCOL.md) |
+| [Capabilities](CAPABILITIES.md) | [Driver capability matrix](Documentation/DriverCapabilityMatrix.md) |
+| [Known limitations](LIMITATIONS.md) | [Security and deployment](SECURITY.md) |
+| [Validation results](TEST_REPORT.md) | [Performance notes](PERFORMANCE.md) |
+
+## Help shape Titan
+
+Found a useful workflow, a missing metric or a rough edge in the interface? [Open an issue](https://github.com/XCisCoX/Titan-Monitoring/issues) with your Windows version, build, data source and the steps to reproduce it. Screenshots and short recordings help make UI reports actionable.
+
+For pull requests, describe the resulting behavior and include the relevant build or test results. UI changes benefit from actual application screenshots; collector and driver changes benefit from explicit source and coverage information.
+
+<p align="center"><strong>If Titan helps you solve a difficult performance problem, give the project a star and share what you found.</strong></p>

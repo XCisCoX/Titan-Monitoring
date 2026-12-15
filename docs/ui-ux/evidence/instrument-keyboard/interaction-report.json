@@ -1,0 +1,24 @@
+{
+  "TimestampUtc": "2026-12-15T07:49:27.0060075Z",
+  "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+  "SHA256": "7889D13CF70AF5FBC86B7EF4EE4C91A99BA5E4AE755DB8DF82E436BCF2D852BB",
+  "IsolatedLocalAppData": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\interaction-profile-12b945a270eb4b909724d61a972813df",
+  "Width": 1280,
+  "Height": 800,
+  "Scope": "Keyboard navigation and isolated appearance profiles; no collector feed or privileged actions",
+  "ProfilesOnly": false,
+  "AppearanceProfiles": "Settings screenshots load actual isolated preferences; they do not prove mouse interaction with each appearance control.",
+  "Records": [
+    {
+      "Action": "Harness execution",
+      "Passed": false,
+      "Error": "Input stopped because this test process does not own the foreground window."
+    },
+    {
+      "Action": "Owned test shutdown",
+      "ExitCode": 0,
+      "Passed": true
+    }
+  ],
+  "VisualReview": "Screenshots require human/agent review; injection or saved-page checks alone do not prove visual correctness."
+}

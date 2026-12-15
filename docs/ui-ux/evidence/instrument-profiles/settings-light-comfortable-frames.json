@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "timing_kind": "wall time; frame build excludes Present/vsync",
+  "native_start_to_first_render_ms": 278.462000,
+  "rendered_frames": 10,
+  "retained_frame_samples": 10,
+  "inactive_frames": 10,
+  "occlusion_tests": 0,
+  "hidden_waits": 0,
+  "minimized_waits": 0,
+  "dpi_scale": 1,
+  "build_wall_ms_p50": 0.5111,
+  "build_wall_ms_p95": 144.1544,
+  "build_wall_ms_p99": 144.1544,
+  "frame_interval_ms_p50": 78.6323,
+  "frame_interval_ms_p95": 161.0222,
+  "frame_interval_ms_p99": 161.0222,
+  "build_wall_ms_samples": [144.1544,28.7883,0.4441,0.8728,0.8877,0.5111,0.3947,1.0006,0.255,0.4887],
+  "frame_interval_ms_samples": [161.0222,96.922,69.1043,80.0076,76.7728,78.6156,77.3156,78.7734,78.6323]
+}

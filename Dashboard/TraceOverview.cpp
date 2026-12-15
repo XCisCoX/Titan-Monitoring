@@ -1,4 +1,5 @@
 #include "Dashboard/TraceOverview.hpp"
+#include "Dashboard/Theme.hpp"
 #include <imgui.h>
 #include <implot.h>
 #include <algorithm>
@@ -10,26 +11,28 @@ namespace {
 struct Lane {
     Track track;
     const char* text;
-    ImVec4 color;
+    std::size_t color;
 };
 struct RowGroup {
     const char* title;
     std::array<Lane, 3> lanes;
 };
 constexpr RowGroup groups[] = {
-    {"CPU and scheduling", {{{Track::scheduler, "Scheduler", {.18f,.39f,.82f,1}},
-                             {Track::profile, "CPU samples", {.50f,.34f,.73f,1}},
-                             {Track::interrupt, "Interrupts and DPCs", {.73f,.39f,.19f,1}}}}},
-    {"I/O activity", {{{Track::storage, "Physical disk", {.08f,.50f,.37f,1}},
-                       {Track::files, "File I/O", {.47f,.36f,.72f,1}},
-                       {Track::network, "Network", {.22f,.43f,.73f,1}}}}},
-    {"Process and driver activity", {{{Track::process, "Process and image", {.20f,.44f,.67f,1}},
-                                      {Track::driver, "Driver callbacks", {.53f,.31f,.70f,1}},
-                                      {Track::memory, "Memory events", {.70f,.41f,.15f,1}}}}},
-    {"Other events and integrity", {{{Track::other, "Other providers", {.22f,.47f,.67f,1}},
-                                      {Track::integrity, "Trace loss markers", {.76f,.30f,.22f,1}},
-                                      {Track::count, nullptr, {}}}}}
+    {"CPU and scheduling", {{{Track::scheduler, "Scheduler", 0},
+                             {Track::profile, "CPU samples", 1},
+                             {Track::interrupt, "Interrupts and DPCs", 3}}}},
+    {"I/O activity", {{{Track::storage, "Physical disk", 2},
+                       {Track::files, "File I/O", 1},
+                       {Track::network, "Network", 5}}}},
+    {"Process and driver activity", {{{Track::process, "Process and image", 0},
+                                      {Track::driver, "Driver callbacks", 6},
+                                      {Track::memory, "Memory events", 3}}}},
+    {"Other events and integrity", {{{Track::other, "Other providers", 5},
+                                    {Track::integrity, "Trace loss markers", 4},
+                                    {Track::count, nullptr, 0}}}}
 };
+
+ImVec4 lane_color(const Lane& lane) { return ui::colors().series[lane.color]; }
 
 void chart_row(const Snapshot& snapshot, const RowGroup& group, double low, double high, float height) {
     std::array<std::uint64_t,3> counts{};
@@ -50,6 +53,8 @@ void chart_row(const Snapshot& snapshot, const RowGroup& group, double low, doub
 
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.f * ui::scale(), 8.f * ui::scale()));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.f * ui::scale(), 2.f * ui::scale()));
     ImGui::BeginChild("summary", ImVec2(0, height), ImGuiChildFlags_Borders|ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::SetWindowFontScale(1.11f);
     ImGui::TextUnformatted(group.title);
@@ -58,9 +63,7 @@ void chart_row(const Snapshot& snapshot, const RowGroup& group, double low, doub
     for (std::size_t i = 0; i < group.lanes.size(); ++i) {
         const auto& lane = group.lanes[i];
         if (!lane.text) continue;
-        ImGui::ColorButton(lane.text, lane.color, ImGuiColorEditFlags_NoTooltip, ImVec2(7, 7));
-        ImGui::SameLine();
-        ImGui::Text("%s", lane.text);
+        ImGui::TextColored(lane_color(lane), "%s", lane.text);
         ImGui::SameLine();
         ImGui::TextDisabled("%llu", static_cast<unsigned long long>(counts[i]));
     }
@@ -70,16 +73,17 @@ void chart_row(const Snapshot& snapshot, const RowGroup& group, double low, doub
         const float width = ImGui::GetContentRegionAvail().x;
         double offset{};
         auto* draw = ImGui::GetWindowDrawList();
-        const float y = begin.y + 8;
+        const float y = begin.y + 4;
         for (std::size_t i = 0; i < group.lanes.size(); ++i) {
             const auto end = offset + static_cast<double>(counts[i]) / static_cast<double>(count);
             if (end > offset) draw->AddRectFilled({begin.x + width * static_cast<float>(offset), y},
                 {begin.x + width * static_cast<float>(end), y + 6.f},
-                ImGui::ColorConvertFloat4ToU32(group.lanes[i].color));
+                ImGui::ColorConvertFloat4ToU32(lane_color(group.lanes[i])));
             offset = end;
         }
     }
     ImGui::EndChild();
+    ImGui::PopStyleVar(2);
 
     ImGui::TableNextColumn();
     if (ImPlot::BeginPlot("##overview-lane", ImVec2(-1, height), ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect)) {
@@ -93,11 +97,11 @@ void chart_row(const Snapshot& snapshot, const RowGroup& group, double low, doub
             if (!counts[i]) continue;
             const auto& lane = group.lanes[i];
             if (i == 0) {
-                auto fill = lane.color; fill.w = .14f;
+                auto fill = lane_color(lane); fill.w = .14f;
                 ImPlot::SetNextFillStyle(fill);
                 ImPlot::PlotShaded(lane.text, times.data(), readings[i].data(), n, 0.0);
             }
-            ImPlot::SetNextLineStyle(lane.color, 1.7f);
+            ImPlot::SetNextLineStyle(lane_color(lane), 1.7f);
             ImPlot::PlotLine(lane.text, times.data(), readings[i].data(), n);
         }
         ImPlot::EndPlot();
@@ -107,20 +111,32 @@ void chart_row(const Snapshot& snapshot, const RowGroup& group, double low, doub
 
 void draw_trace_overview(const Snapshot& snapshot, bool recent) {
     if (snapshot.buckets.empty() || !(snapshot.bucket_width > 0.)) {
-        ImGui::TextDisabled("Waiting for trace events.");
+        ui::empty_state("Waiting for trace events", "Connect to live capture or open a supported ETL/archive recording. Event counts are not resource utilization.");
         return;
     }
+    ui::badge(snapshot.finished ? "Historical capture" : "Live event source", snapshot.finished ? ui::Tone::neutral : ui::Tone::success);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%llu delivered · %zu retained records", static_cast<unsigned long long>(snapshot.total), snapshot.rows.size());
+    ImGui::SameLine();
+    ImGui::TextDisabled("·  events per second · %s · %.3g s aggregation", recent ? "latest minute" : "full capture",
+                        snapshot.bucket_width);
     const double high = std::max(snapshot.last + snapshot.bucket_width * .5, snapshot.first + .05);
     const double low = recent ? std::max(snapshot.first - snapshot.bucket_width * .5, high - 60.) :
                                 snapshot.first - snapshot.bucket_width * .5;
-    ImGui::TextDisabled("Events per second · %s · %.3g s aggregation", recent ? "latest minute" : "full capture",
-                        snapshot.bucket_width);
-    if (snapshot.trace.events_lost || snapshot.trace.buffers_lost)
-        ImGui::TextWrapped("ETW reported loss. Charts summarize the delivered events.");
-    const auto height = std::clamp((ImGui::GetContentRegionAvail().y - 12.f) / std::size(groups), 130.f, 200.f);
+    if (snapshot.trace.events_lost || snapshot.trace.buffers_lost || snapshot.trace.live_delivery_lost)
+        ui::badge("Partial capture · charts summarize delivered events", ui::Tone::warning);
+    if (snapshot.evicted) ImGui::TextDisabled("Older detailed records were evicted; aggregated event history remains bounded.");
+    // Each summary/plot pair is one row of a two-column table. Reserve the
+    // per-row item spacing so the final row cannot push the workspace into a
+    // scrollbar when the page already fits. The summary card needs room for a
+    // title, three lane counts and the distribution bar before it would scroll.
+    const float row_gap = ImGui::GetStyle().ItemSpacing.y + 2.f * ui::scale();
+    const float available = (std::max)(380.f * ui::scale(), ImGui::GetContentRegionAvail().y - row_gap * static_cast<float>(std::size(groups)));
+    const auto height = std::clamp(available / static_cast<float>(std::size(groups)),
+        104.f * ui::scale(), 180.f * ui::scale());
     const bool aligned = ImPlot::BeginAlignedPlots("trace-alignment");
     if (ImGui::BeginTable("trace-overview", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
-        ImGui::TableSetupColumn("Summary", ImGuiTableColumnFlags_WidthFixed, 265.f);
+        ImGui::TableSetupColumn("Summary", ImGuiTableColumnFlags_WidthFixed, std::clamp(ImGui::GetContentRegionAvail().x * .23f, 160.f * ui::scale(), 265.f * ui::scale()));
         ImGui::TableSetupColumn("Timeline", ImGuiTableColumnFlags_WidthStretch, 1.f);
         for (int i = 0; i < std::size(groups); ++i) {
             ImGui::PushID(i);

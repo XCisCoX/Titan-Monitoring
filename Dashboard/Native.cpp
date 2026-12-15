@@ -1,4 +1,5 @@
 #include "Native.hpp"
+#include "Dashboard/Theme.hpp"
 
 #include "Shared/Utf.hpp"
 
@@ -7,6 +8,7 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <imgui.h>
@@ -17,6 +19,14 @@
 #include <array>
 #include <algorithm>
 #include <filesystem>
+#include <cmath>
+#include <deque>
+#include <fstream>
+#include <iomanip>
+#include <locale>
+#include <sstream>
+#include <utility>
+#include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -57,7 +67,73 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t window_class[] = L"TitanKernelObservatoryDashboard";
-constexpr wchar_t application_name[] = L"TITAN Kernel Observatory";
+constexpr wchar_t application_name[] = L"TITAN Monitor";
+using Clock = std::chrono::steady_clock;
+
+bool dark_theme = true;
+float applied_dpi = 1.f;
+std::wstring metrics_path;
+UiFrameStats frame_statistics;
+
+struct FrameMeasurements {
+    std::deque<double> build, interval;
+    std::uint64_t inactive_frames{}, occlusion_tests{}, hidden_waits{}, minimized_waits{};
+    double first_render_ms{};
+    static void retain(std::deque<double>& values, double value) {
+        if (values.size() == 4096) values.pop_front();
+        values.push_back(value);
+    }
+    static double percentile(const std::deque<double>& values, double quantile) {
+        if (values.empty()) return 0.;
+        std::vector<double> sorted(values.begin(), values.end());
+        std::sort(sorted.begin(), sorted.end());
+        return sorted[static_cast<std::size_t>(std::ceil(quantile * sorted.size())) - 1];
+    }
+    static std::string statistic(const std::deque<double>& values, double quantile) {
+        if (values.empty()) return "null";
+        std::ostringstream result;
+        result.imbue(std::locale::classic());
+        result << std::setprecision(9) << percentile(values, quantile);
+        return result.str();
+    }
+    bool write() const {
+        if (metrics_path.empty()) return true;
+        std::ofstream output(std::filesystem::path(metrics_path), std::ios::binary);
+        if (!output) return false;
+        output.imbue(std::locale::classic());
+        output << std::setprecision(9)
+               << "{\n  \"schema\": 1,\n  \"timing_kind\": \"wall time; frame build excludes Present/vsync\","
+               << "\n  \"native_start_to_first_render_ms\": "
+               << (frame_statistics.rendered_frames ? std::to_string(first_render_ms) : "null")
+               << ",\n  \"rendered_frames\": " << frame_statistics.rendered_frames
+               << ",\n  \"retained_frame_samples\": " << build.size()
+               << ",\n  \"inactive_frames\": " << inactive_frames
+               << ",\n  \"occlusion_tests\": " << occlusion_tests
+               << ",\n  \"hidden_waits\": " << hidden_waits
+               << ",\n  \"minimized_waits\": " << minimized_waits
+               << ",\n  \"dpi_scale\": " << applied_dpi
+               << ",\n  \"build_wall_ms_p50\": " << statistic(build, .50)
+               << ",\n  \"build_wall_ms_p95\": " << statistic(build, .95)
+               << ",\n  \"build_wall_ms_p99\": " << statistic(build, .99)
+               << ",\n  \"frame_interval_ms_p50\": " << statistic(interval, .50)
+               << ",\n  \"frame_interval_ms_p95\": " << statistic(interval, .95)
+               << ",\n  \"frame_interval_ms_p99\": " << statistic(interval, .99);
+        const auto array = [&](const char* name, const std::deque<double>& values) {
+            output << ",\n  \"" << name << "\": [";
+            bool first = true;
+            for (const auto value : values) {
+                if (!first) output << ',';
+                output << value;
+                first = false;
+            }
+            output << ']';
+        };
+        array("build_wall_ms_samples", build);
+        array("frame_interval_ms_samples", interval);
+        output << "\n}\n";
+        return output.good();
+    }
+};
 
 class Renderer {
 public:
@@ -171,94 +247,129 @@ std::string settings_path() {
     return error ? std::string{} : utf8((folder / L"dashboard.ini").wstring());
 }
 
-void apply_style(float scale, bool dark) {
-    auto& style = ImGui::GetStyle();
-    style = ImGuiStyle{};
-    if (dark) ImGui::StyleColorsDark();
-    else ImGui::StyleColorsLight();
-    auto* colors = style.Colors;
-    if (dark) {
-    colors[ImGuiCol_Text]              = ImVec4(0.88f, 0.92f, 0.97f, 1.0f);
-    colors[ImGuiCol_TextDisabled]      = ImVec4(0.58f, 0.65f, 0.74f, 1.0f);
-    colors[ImGuiCol_WindowBg]          = ImVec4(0.062f, 0.080f, 0.113f, 1.0f);
-    colors[ImGuiCol_TitleBg]           = ImVec4(0.077f, 0.098f, 0.135f, 1.0f);
-    colors[ImGuiCol_TitleBgActive]     = ImVec4(0.091f, 0.126f, 0.170f, 1.0f);
-    colors[ImGuiCol_MenuBarBg]         = ImVec4(0.067f, 0.088f, 0.126f, 1.0f);
-    colors[ImGuiCol_PopupBg]           = ImVec4(0.088f, 0.110f, 0.15f, 0.99f);
-    colors[ImGuiCol_Border]            = ImVec4(0.19f, 0.23f, 0.31f, 1.0f);
-    colors[ImGuiCol_FrameBg]           = ImVec4(0.11f, 0.15f, 0.20f, 1.0f);
-    colors[ImGuiCol_FrameBgHovered]    = ImVec4(0.15f, 0.21f, 0.27f, 1.0f);
-    colors[ImGuiCol_FrameBgActive]     = ImVec4(0.18f, 0.25f, 0.32f, 1.0f);
-    colors[ImGuiCol_Button]            = ImVec4(0.12f, 0.19f, 0.25f, 1.0f);
-    colors[ImGuiCol_ButtonHovered]     = ImVec4(0.14f, 0.30f, 0.34f, 1.0f);
-    colors[ImGuiCol_ButtonActive]      = ImVec4(0.14f, 0.39f, 0.42f, 1.0f);
-    colors[ImGuiCol_Header]            = ImVec4(0.13f, 0.19f, 0.25f, 1.0f);
-    colors[ImGuiCol_HeaderHovered]     = ImVec4(0.15f, 0.27f, 0.32f, 1.0f);
-    colors[ImGuiCol_HeaderActive]      = ImVec4(0.16f, 0.33f, 0.37f, 1.0f);
-    colors[ImGuiCol_Tab]               = ImVec4(0.090f, 0.119f, 0.160f, 1.0f);
-    colors[ImGuiCol_TabHovered]        = ImVec4(0.14f, 0.28f, 0.32f, 1.0f);
-    colors[ImGuiCol_TabSelected]       = ImVec4(0.13f, 0.23f, 0.28f, 1.0f);
-    colors[ImGuiCol_TabSelectedOverline] = ImVec4(0.28f, 0.79f, 0.75f, 1.0f);
-    colors[ImGuiCol_CheckMark]         = ImVec4(0.31f, 0.85f, 0.78f, 1.0f);
-    colors[ImGuiCol_TableHeaderBg]      = ImVec4(0.083f, 0.12f, 0.17f, 1.0f);
-    colors[ImGuiCol_TableRowBgAlt]      = ImVec4(0.083f, 0.102f, 0.140f, 1.0f);
-    } else {
-        colors[ImGuiCol_Text]              = ImVec4(.11f,.17f,.26f,1);
-        colors[ImGuiCol_TextDisabled]      = ImVec4(.37f,.43f,.52f,1);
-        colors[ImGuiCol_WindowBg]          = ImVec4(.96f,.97f,.99f,1);
-        colors[ImGuiCol_ChildBg]           = ImVec4(.99f,.995f,1,1);
-        colors[ImGuiCol_PopupBg]           = ImVec4(1,1,1,1);
-        colors[ImGuiCol_TitleBg]           = ImVec4(.91f,.93f,.97f,1);
-        colors[ImGuiCol_TitleBgActive]     = ImVec4(.87f,.91f,.98f,1);
-        colors[ImGuiCol_Border]            = ImVec4(.81f,.86f,.93f,1);
-        colors[ImGuiCol_FrameBg]           = ImVec4(1,1,1,1);
-        colors[ImGuiCol_FrameBgHovered]    = ImVec4(.89f,.93f,1,1);
-        colors[ImGuiCol_FrameBgActive]     = ImVec4(.84f,.90f,.99f,1);
-        colors[ImGuiCol_Button]            = ImVec4(.89f,.92f,.98f,1);
-        colors[ImGuiCol_ButtonHovered]     = ImVec4(.82f,.89f,1,1);
-        colors[ImGuiCol_ButtonActive]      = ImVec4(.77f,.85f,.99f,1);
-        colors[ImGuiCol_Header]            = ImVec4(.81f,.88f,1,1);
-        colors[ImGuiCol_HeaderHovered]     = ImVec4(.84f,.90f,1,1);
-        colors[ImGuiCol_HeaderActive]      = ImVec4(.76f,.85f,1,1);
-        colors[ImGuiCol_TableHeaderBg]      = ImVec4(.88f,.92f,.98f,1);
-        colors[ImGuiCol_TableRowBgAlt]      = ImVec4(.92f,.94f,.98f,.7f);
-    }
-    style.WindowPadding = ImVec2(18, 14);
-    style.FramePadding = ImVec2(9, 6);
-    style.CellPadding = ImVec2(8, 4);
-    style.ItemSpacing = ImVec2(8, 8);
-    style.FrameRounding = 4;
-    style.WindowRounding = 3;
-    style.PopupRounding = 4;
-    style.TabRounding = 5;
-    style.ScaleAllSizes(scale);
-    auto& plot = ImPlot::GetStyle();
-    if (dark) ImPlot::StyleColorsDark();
-    else ImPlot::StyleColorsLight();
-    plot.Colors[ImPlotCol_PlotBg] = dark ? ImVec4(.043f,.059f,.084f,1) : ImVec4(1,1,1,1);
-    plot.Colors[ImPlotCol_PlotBorder] = colors[ImGuiCol_Border];
-    plot.Colors[ImPlotCol_AxisGrid] = dark ? ImVec4(.18f,.24f,.31f,.36f) : ImVec4(.44f,.53f,.67f,.23f);
-}
-
 void configure_font(float scale) {
     wchar_t system_path[MAX_PATH]{};
     const auto length = GetWindowsDirectoryW(system_path, ARRAYSIZE(system_path));
     auto& io = ImGui::GetIO();
+    // The interface uses punctuation outside Latin-1 (em dash for unavailable
+    // readings, middle dot between facts, arrows and range dashes). Without
+    // these ranges the atlas would draw a replacement glyph instead.
+    static ImVector<ImWchar> ranges;
+    if (ranges.empty()) {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
+        builder.AddText("—–…·×→←↑↓≥≤±°≈");
+        builder.BuildRanges(&ranges);
+    }
+    ImFont* normal{};
+    ImFont* mono{};
+    ImFont* display{};
     if (length && length < ARRAYSIZE(system_path)) {
-        const auto font_path = std::filesystem::path(system_path) / L"Fonts" / L"segoeui.ttf";
+        const auto folder = std::filesystem::path(system_path) / L"Fonts";
+        const auto font_path = folder / L"segoeui.ttf";
         std::error_code error;
         if (std::filesystem::is_regular_file(font_path, error)) {
-            io.Fonts->AddFontFromFileTTF(utf8(font_path.wstring()).c_str(), 16.0f * scale);
+            normal = io.Fonts->AddFontFromFileTTF(utf8(font_path.wstring()).c_str(), 16.0f * scale,
+                nullptr, ranges.Data);
+        }
+        const auto mono_path = folder / L"consola.ttf";
+        if (std::filesystem::is_regular_file(mono_path, error)) {
+            mono = io.Fonts->AddFontFromFileTTF(utf8(mono_path.wstring()).c_str(), 16.0f * scale,
+                nullptr, ranges.Data);
+        }
+        const auto display_path = folder / L"seguisb.ttf";
+        if (std::filesystem::is_regular_file(display_path, error)) {
+            display = io.Fonts->AddFontFromFileTTF(utf8(display_path.wstring()).c_str(), 32.0f * scale,
+                nullptr, ranges.Data);
         }
     }
-    if (io.Fonts->Fonts.empty()) {
+    if (!normal) {
         ImFontConfig configuration;
         configuration.SizePixels = 16.0f * scale;
-        io.Fonts->AddFontDefault(&configuration);
+        normal = io.Fonts->AddFontDefault(&configuration);
     }
+    ui::set_fonts(normal, mono ? mono : normal, display);
+}
+
+// Decodes the packaged brand mark into a mip-mapped GPU texture. The texture
+// is retained for the process lifetime and registered with the theme so every
+// workspace can draw the same identity. Failure is non-fatal: the header falls
+// back to the primitive mark drawn by ui::brand_mark.
+bool load_brand_texture(ID3D11Device* device, ID3D11DeviceContext* context) {
+    if (!device || !context) return false;
+    const auto resource = FindResourceW(nullptr, L"TITAN_LOGO", RT_RCDATA);
+    if (!resource) return false;
+    const auto size = SizeofResource(nullptr, resource);
+    const auto loaded = LoadResource(nullptr, resource);
+    const auto* bytes = loaded ? static_cast<const BYTE*>(LockResource(loaded)) : nullptr;
+    if (!bytes || !size) return false;
+
+    const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    struct Apartment {
+        HRESULT result;
+        ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment{com};
+
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return false;
+    ULONG written{};
+    if (FAILED(stream->Write(bytes, size, &written)) || written != size) return false;
+    LARGE_INTEGER beginning{};
+    if (FAILED(stream->Seek(beginning, STREAM_SEEK_SET, nullptr))) return false;
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(factory.GetAddressOf()))) &&
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)))
+        return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter))) return false;
+    if (FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+            nullptr, 0., WICBitmapPaletteTypeCustom))) return false;
+    UINT width{}, height{};
+    if (FAILED(converter->GetSize(&width, &height)) || !width || !height) return false;
+    std::vector<BYTE> pixels(static_cast<std::size_t>(width) * height * 4);
+    if (FAILED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data())))
+        return false;
+
+    D3D11_TEXTURE2D_DESC description{};
+    description.Width = width;
+    description.Height = height;
+    description.MipLevels = 0;
+    description.ArraySize = 1;
+    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    description.SampleDesc = {1, 0};
+    description.Usage = D3D11_USAGE_DEFAULT;
+    description.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    description.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&description, nullptr, &texture))) return false;
+    context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), width * 4, 0);
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = description.Format;
+    view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MipLevels = static_cast<UINT>(-1);
+    ComPtr<ID3D11ShaderResourceView> shader_view;
+    if (FAILED(device->CreateShaderResourceView(texture.Get(), &view, &shader_view))) return false;
+    context->GenerateMips(shader_view.Get());
+
+    static ComPtr<ID3D11ShaderResourceView> retained;
+    retained = shader_view;
+    ui::set_brand_texture(reinterpret_cast<ImTextureID>(retained.Get()),
+        {static_cast<float>(width), static_cast<float>(height)});
+    return true;
 }
 
 }
+
+void configure_metrics(std::wstring path) { metrics_path = std::move(path); }
+UiFrameStats ui_frame_stats() noexcept { return frame_statistics; }
 
 std::wstring windows_error(DWORD error) {
     wchar_t* message{};
@@ -329,16 +440,23 @@ std::optional<std::wstring> choose_file(HWND owner, FileDialog purpose) {
 }
 
 void set_theme(HWND window, bool dark) {
-    apply_style(ImGui_ImplWin32_GetDpiScaleForHwnd(window), dark);
+    dark_theme = dark;
+    applied_dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(window);
+    ui::apply_theme(applied_dpi, dark, ui::density());
     const BOOL use_dark = dark ? TRUE : FALSE;
     if (FAILED(DwmSetWindowAttribute(window, 20, &use_dark, sizeof(use_dark))))
         DwmSetWindowAttribute(window, 19, &use_dark, sizeof(use_dark));
-    const COLORREF caption = dark ? RGB(16, 20, 29) : RGB(243, 246, 252);
+    const auto surface = ui::colors().background;
+    const COLORREF caption = RGB(static_cast<BYTE>(surface.x * 255),
+                                static_cast<BYTE>(surface.y * 255), static_cast<BYTE>(surface.z * 255));
     DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
 }
 
 int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)>& frame,
                std::chrono::milliseconds smoke_duration) {
+    const auto native_begin = Clock::now();
+    frame_statistics = {};
+    FrameMeasurements measurements;
     ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSEXW class_info{};
     class_info.cbSize = sizeof(class_info);
@@ -358,7 +476,8 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
     WindowState state;
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT, width = 1472, height = 930;
     POINT cursor{};
-    MONITORINFO screen{sizeof(screen)};
+    MONITORINFO screen{};
+    screen.cbSize = sizeof(screen);
     if (GetCursorPos(&cursor) &&
         GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &screen)) {
         const auto available_width = screen.rcWork.right - screen.rcWork.left;
@@ -396,28 +515,36 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
     const auto ini_path = smoke_duration.count() ? std::string{} : settings_path();
     io.IniFilename = ini_path.empty() ? nullptr : ini_path.c_str();
     const auto scale = ImGui_ImplWin32_GetDpiScaleForHwnd(window);
-    set_theme(window, false);
     configure_font(scale);
+    set_theme(window, true);
     const bool win32_ready = ImGui_ImplWin32_Init(window);
     const bool dx_ready = win32_ready && ImGui_ImplDX11_Init(renderer.device.Get(), renderer.context.Get());
     result = dx_ready ? S_OK : E_FAIL;
+    if (dx_ready) load_brand_texture(renderer.device.Get(), renderer.context.Get());
     ShowWindow(window, SW_SHOWDEFAULT);
     UpdateWindow(window);
     bool done = !dx_ready;
     bool rendered = false;
-    const auto begin = std::chrono::steady_clock::now();
+    const auto begin = Clock::now();
+    auto next_inactive_frame = begin;
+    auto previous_frame = Clock::time_point{};
+    bool occluded{};
     while (!done) {
         MSG message;
+        bool interaction{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            interaction = interaction || (message.message >= WM_MOUSEFIRST && message.message <= WM_MOUSELAST) ||
+                (message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST) || message.message == WM_ACTIVATE;
             TranslateMessage(&message);
             DispatchMessageW(&message);
             done = done || message.message == WM_QUIT;
         }
-        if (done || (smoke_duration.count() && std::chrono::steady_clock::now() - begin > smoke_duration)) {
+        if (done || (smoke_duration.count() && Clock::now() - begin > smoke_duration)) {
             break;
         }
         if (state.minimized) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            ++measurements.minimized_waits;
+            MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             continue;
         }
         if (state.width && state.height) {
@@ -427,6 +554,39 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
                 break;
             }
         }
+        if (rendered && !IsWindowVisible(window)) {
+            ++measurements.hidden_waits;
+            MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            continue;
+        }
+        if (occluded) {
+            ++measurements.occlusion_tests;
+            result = renderer.swap_chain->Present(0, DXGI_PRESENT_TEST);
+            if (result == DXGI_STATUS_OCCLUDED) {
+                MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
+            if (FAILED(result)) break;
+            occluded = false;
+        }
+        const bool inactive = GetForegroundWindow() != window;
+        const auto now = Clock::now();
+        if (inactive && !interaction && now < next_inactive_frame) {
+            const auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(next_inactive_frame - now).count();
+            MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>((std::max)(1LL, delay)),
+                                       QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            continue;
+        }
+        const auto current_dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(window);
+        if (std::abs(current_dpi - applied_dpi) > .01f) {
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            ImGui::GetIO().Fonts->Clear();
+            configure_font(current_dpi);
+            applied_dpi = current_dpi;
+            ui::apply_theme(current_dpi, dark_theme, ui::density());
+            if (!ImGui_ImplDX11_CreateDeviceObjects()) { result = E_FAIL; break; }
+        }
+        const auto build_begin = Clock::now();
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -434,15 +594,29 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
         ImGui::Render();
         renderer.clear();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        const auto build_end = Clock::now();
+        frame_statistics.build_ms = std::chrono::duration<double, std::milli>(build_end - build_begin).count();
+        frame_statistics.interval_ms = previous_frame == Clock::time_point{} ? 0. :
+            std::chrono::duration<double, std::milli>(build_begin - previous_frame).count();
+        frame_statistics.frames_per_second = frame_statistics.interval_ms > 0. ? 1000. / frame_statistics.interval_ms : 0.;
+        ++frame_statistics.rendered_frames;
+        frame_statistics.available = frame_statistics.rendered_frames > 1;
+        previous_frame = build_begin;
+        if (!metrics_path.empty()) {
+            FrameMeasurements::retain(measurements.build, frame_statistics.build_ms);
+            if (frame_statistics.interval_ms > 0.) FrameMeasurements::retain(measurements.interval, frame_statistics.interval_ms);
+        }
+        if (!rendered) measurements.first_render_ms = std::chrono::duration<double, std::milli>(build_end - native_begin).count();
+        if (inactive) ++measurements.inactive_frames;
         result = renderer.swap_chain->Present(1, 0);
         if (FAILED(result)) {
             break;
         }
         rendered = true;
-        if (result == DXGI_STATUS_OCCLUDED) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        }
+        occluded = result == DXGI_STATUS_OCCLUDED;
+        next_inactive_frame = build_begin + std::chrono::milliseconds(66);
     }
+    if (!measurements.write() && SUCCEEDED(result)) result = E_FAIL;
     if (dx_ready) {
         ImGui_ImplDX11_Shutdown();
     }

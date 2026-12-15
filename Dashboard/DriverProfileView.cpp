@@ -1,6 +1,7 @@
 #include "Dashboard/DriverProfileView.hpp"
 #include "Dashboard/DriverIdentity.hpp"
 #include "Dashboard/Native.hpp"
+#include "Dashboard/Theme.hpp"
 #include "Collector/SymbolEngine/Symbols.hpp"
 #include "Collector/ETW/HardwareSources.hpp"
 
@@ -21,26 +22,58 @@
 
 namespace titan::dashboard {
 namespace {
-constexpr auto table_style = ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
+constexpr auto table_style = ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp |
+    ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | ImGuiTableFlags_Hideable |
+    ImGuiTableFlags_BordersInnerH;
 
 unsigned long long number(std::uint64_t value) { return static_cast<unsigned long long>(value); }
 
-void field(const char* label, const std::string& value) {
-    if (value.empty()) ImGui::TextDisabled("%s  Unavailable", label);
-    else ImGui::TextWrapped("%s  %s", label, value.c_str());
+void field(const char* label, const std::string& value, bool technical = false) {
+    ImGui::PushID(label);
+    ImGui::TextDisabled("%s", label);
+    if (ImGui::GetContentRegionAvail().x > 430.f * ui::scale()) ImGui::SameLine(156.f * ui::scale());
+    if (value.empty()) ImGui::TextDisabled("Unavailable");
+    else {
+        if (technical) ImGui::PushFont(ui::monospace());
+        ImGui::TextWrapped("%s", value.c_str());
+        if (technical) ImGui::PopFont();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Right-click to copy this value.");
+        if (ImGui::BeginPopupContextItem("Copy field")) {
+            if (ImGui::MenuItem("Copy value")) ImGui::SetClipboardText(value.c_str());
+            ImGui::EndPopup();
+        }
+    }
+    ImGui::PopID();
+}
+
+float table_height(float preferred) {
+    return std::clamp(ImGui::GetContentRegionAvail().y, 120.f * ui::scale(), preferred * ui::scale());
 }
 
 void percentiles(const Distribution& values, double scale, const char* unit) {
-    ImGui::Text("P50 %.3f  P90 %.3f  P95 %.3f  P99 %.3f  P99.9 %.3f %s", values.p50 * scale,
-        values.p90 * scale, values.p95 * scale, values.p99 * scale, values.p999 * scale, unit);
+    ImGui::PushID(unit);
+    const int columns = ImGui::GetContentRegionAvail().x > 560.f * ui::scale() ? 5 : 2;
+    if (ImGui::BeginTable("percentiles", columns, ImGuiTableFlags_SizingStretchSame)) {
+        constexpr std::array labels{"P50", "P90", "P95", "P99", "P99.9"};
+        const std::array numbers{values.p50, values.p90, values.p95, values.p99, values.p999};
+        for (std::size_t i = 0; i < labels.size(); ++i) {
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("%s", labels[i]);
+            ImGui::PushFont(ui::monospace());
+            ImGui::Text("%.3f %s", numbers[i] * scale, unit);
+            ImGui::PopFont();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopID();
 }
 
 void latency(const char* label, const DriverLatency& value) {
     ImGui::PushID(label);
     ImGui::SeparatorText(label);
-    if (!value.count) ImGui::TextDisabled("Unavailable. No attributed records.");
-    else ImGui::Text("%llu observed · %llu timed", number(value.count), number(value.timed));
-    if (value.timed) ImGui::Text("Total %.3f ms · mean %.3f us · maximum %.3f us",
+    if (!value.count) ui::empty_state("No attributed records", "This capture does not provide a measurement for the selected image.");
+    else ImGui::TextWrapped("%llu observed · %llu timed", number(value.count), number(value.timed));
+    if (value.timed) ImGui::TextWrapped("Total %.3f ms · mean %.3f us · maximum %.3f us",
         value.total * 1000., value.total * 1e6 / value.timed, value.maximum * 1e6);
     if (value.recent) {
         ImGui::TextDisabled("%llu most recent timed records", number(value.recent_count));
@@ -70,8 +103,10 @@ bool history(const DriverUsage& driver, bool interrupts, bool overview = false) 
             b[i] = point.sample_coverage ? 100. * point.samples / point.delivered : nan;
         }
     }
-    if (ImPlot::BeginPlot(interrupts ? "##interrupts" : "##cpu", ImVec2(-1, overview ? 235.f : 200.f))) {
+    if (ImPlot::BeginPlot(interrupts ? "##interrupts" : "##cpu", ImVec2(-1, (overview ? 180.f : 200.f) * ui::scale()))) {
         ImPlot::SetupAxes(overview ? "Time relative to latest sample (s)" : "Trace time (s)", interrupts ? "Observed time (ms)" : "%");
+        ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_Horizontal);
+        ImPlot::SetupAxisFormat(ImAxis_X1, "%.1f s");
         if (overview) {
             double peak{};
             const auto newest = time[count - 1];
@@ -87,27 +122,32 @@ bool history(const DriverUsage& driver, bool interrupts, bool overview = false) 
             ImPlot::SetupAxisLimits(ImAxis_X1, (std::min)(-4., first.value_or(time.front()) - .5), .5, ImPlotCond_Always);
             ImPlot::SetupAxisLimits(ImAxis_Y1, 0., std::clamp(peak * 1.20, .25, 100.), ImPlotCond_Always);
         }
-        if (interrupts || capacity)
-            ImPlot::PlotLine(interrupts ? "DPC" : "CPU usage", time.data(), a.data(), static_cast<int>(count));
-        if (interrupts || !overview || !capacity)
+        if (interrupts || capacity) {
+            ImPlot::SetNextLineStyle(ui::colors().series[interrupts ? 3 : 0], 1.7f * ui::scale());
+            ImPlot::PlotLine(interrupts ? "DPC" : "CPU estimate", time.data(), a.data(), static_cast<int>(count));
+        }
+        if (interrupts || !overview || !capacity) {
+            ImPlot::SetNextLineStyle(ui::colors().series[interrupts ? 4 : 1], 1.7f * ui::scale());
             ImPlot::PlotLine(interrupts ? "ISR" : "Sample share", time.data(), b.data(), static_cast<int>(count));
+        }
         ImPlot::EndPlot();
     }
     return true;
 }
 
 void cpu(const DriverUsage& driver, const DriverReport& report) {
+    ui::badge("Sampled estimate", ui::Tone::info);
     if (driver.current_capacity)
-        ImGui::Text("CPU usage  %.3f%% of system capacity · %u seconds of coverage",
+        ImGui::TextWrapped("CPU usage  %.3f%% of system capacity · %u seconds of coverage",
             *driver.current_capacity, driver.capacity_window_seconds);
     else ImGui::TextDisabled("System capacity estimate unavailable for the current window");
-    if (driver.sampled_window) ImGui::Text(
+    if (driver.sampled_window && report.delivered_samples) ImGui::TextWrapped(
         "Delivered sample share  %.3f%% · %llu / %llu records in %.0f s",
         100. * driver.samples / report.delivered_samples, number(driver.samples),
         number(report.delivered_samples), report.window_seconds);
     if (driver.session_samples) ImGui::Text("Exclusive coverage  %llu samples", number(driver.session_samples));
     if (driver.estimated_cpu_seconds) ImGui::Text("Estimated exclusive CPU time  %.5f CPU s", *driver.estimated_cpu_seconds);
-    if (driver.inclusive_samples) ImGui::Text("Inclusive stack coverage  %llu samples · %llu matched driver leaf stacks",
+    if (driver.inclusive_samples) ImGui::TextWrapped("Inclusive stack coverage  %llu samples · %llu matched driver leaf stacks",
         number(driver.inclusive_samples), number(driver.stack_samples));
     else ImGui::TextDisabled("Inclusive CPU coverage unavailable. Matching stacks are required.");
     if (driver.cpu_windows) {
@@ -115,7 +155,7 @@ void cpu(const DriverUsage& driver, const DriverReport& report) {
             driver.cpu_windows->mean, driver.cpu_windows->maximum);
         percentiles(*driver.cpu_windows, 1., "%");
     }
-    ImGui::TextDisabled("ETW sampled estimate. Capacity uses recorded sample intervals and logical processor count.");
+    ImGui::TextWrapped("Capacity uses recorded sample intervals and logical processor count. Sample share is a different denominator.");
     history(driver, false);
     if (!driver.processors.empty() && ImGui::BeginTable("cpu-cores", 2, table_style)) {
         ImGui::TableSetupColumn("ETW processor index");
@@ -141,13 +181,13 @@ std::string value_text(double value, const char* format) {
 
 void overview_card(const char* label, const std::string& value, const std::string& context) {
     ImGui::TableNextColumn();
-    const bool shown = ImGui::BeginChild(label, ImVec2(0, 84), ImGuiChildFlags_Borders,
+    const bool shown = ImGui::BeginChild(label, ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 3.4f), ImGuiChildFlags_Borders,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (shown) {
         ImGui::TextDisabled("%s", label);
-        ImGui::SetWindowFontScale(1.35f);
-        ImGui::TextUnformatted(value.c_str());
-        ImGui::SetWindowFontScale(1.f);
+        ImGui::PushFont(ui::monospace());
+        ImGui::TextColored(ui::colors().text, "%s", value.c_str());
+        ImGui::PopFont();
         ImGui::TextDisabled("%s", context.c_str());
     }
     ImGui::EndChild();
@@ -156,32 +196,33 @@ void overview_card(const char* label, const std::string& value, const std::strin
 void overview(const DriverUsage& driver, const DriverReport& report, const DriverUsage* service) {
     const auto status = driver.lifecycle_uncertain ? "Status uncertain" :
         (driver.active || service ? "Loaded" : driver.image && driver.image->unload_seconds ? "Unloaded" : "Status unavailable");
-    ImGui::TextUnformatted(status);
+    ui::badge(status, driver.lifecycle_uncertain ? ui::Tone::warning :
+        driver.active || service ? ui::Tone::success : ui::Tone::neutral);
     if (service && !service->service_name.empty()) {
         ImGui::SameLine();
         ImGui::TextDisabled("|  %s", service->service_name.c_str());
     }
     if (report.partial) {
         ImGui::SameLine();
-        ImGui::TextDisabled("|  Partial capture");
+        ui::badge("Partial capture", ui::Tone::warning);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Loss or correlation limits affected this trace.");
     }
-    const auto cols = ImGui::GetContentRegionAvail().x >= 720.f ? 4 : 2;
+    const auto cols = ImGui::GetContentRegionAvail().x >= 720.f * ui::scale() ? 4 : 2;
     if (ImGui::BeginTable("summary", cols, ImGuiTableFlags_SizingStretchSame)) {
         overview_card("CPU usage", driver.current_capacity
                 ? (driver.current_capacity.value() > 0 && driver.current_capacity.value() < .01
                     ? "<0.01%" : value_text(*driver.current_capacity, "%.2f%%"))
-                : "N/A",
-            driver.current_capacity ? std::to_string(driver.capacity_window_seconds) + " s of sampled activity" : "Awaiting interval and samples");
-        overview_card("CPU samples", driver.sampled_window ? std::to_string(driver.samples) : "N/A",
-            report.window_seconds > 0 ? value_text(report.window_seconds, "Latest %.0f s") : "Awaiting samples");
+                : "—",
+            driver.current_capacity ? std::to_string(driver.capacity_window_seconds) + " s · sampled" : "Unavailable");
+        overview_card("CPU samples", driver.sampled_window ? std::to_string(driver.samples) : "—",
+            report.window_seconds > 0 ? value_text(report.window_seconds, "Window · %.0f s") : "Unavailable");
         const auto& pool = driver.pool;
         const auto has_pool = pool.allocations != 0;
-        overview_card("Outstanding pool", has_pool ? value_text((pool.paged + pool.nonpaged + pool.other) / 1024., "%.1f KiB") : "N/A",
-            has_pool ? "Tracked allocations" : "Pool data unavailable");
+        overview_card("Outstanding pool", has_pool ? value_text((pool.paged + pool.nonpaged + pool.other) / 1024., "%.1f KiB") : "—",
+            has_pool ? "Stack-inferred" : "Unavailable");
         const auto p99 = driver.dpc.recent ? std::optional(driver.dpc.recent->p99)
             : driver.isr.recent ? std::optional(driver.isr.recent->p99) : std::nullopt;
-        overview_card("Interrupt P99", p99 ? value_text(*p99 * 1e6, "%.1f µs") : "N/A",
+        overview_card("Interrupt P99", p99 ? value_text(*p99 * 1e6, "%.1f µs") : "—",
             p99 ? (driver.dpc.recent ? "DPC duration" : "ISR duration") : "No timed events");
         ImGui::EndTable();
     }
@@ -199,6 +240,7 @@ void overview(const DriverUsage& driver, const DriverReport& report, const Drive
 }
 
 void memory(const DriverUsage& driver, const DriverReport& report) {
+    ui::badge("Stack-inferred ownership", ui::Tone::info);
     if (driver.image) ImGui::Text("Mapped image  %llu bytes", number(driver.image->size));
     ImGui::TextDisabled("Resident image bytes and locked memory unavailable");
     const auto& pool = driver.pool;
@@ -248,7 +290,7 @@ void memory(const DriverUsage& driver, const DriverReport& report) {
         ImGui::EndTable();
     }
     if (!pool.recent_events.empty() && ImGui::BeginTable("pool-events", 6,
-        table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 200))) {
+        table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, table_height(240)))) {
         constexpr std::array names{"Time (s)", "Operation", "Bytes", "Tag", "Allocating RVA", "Lifetime (s)"};
         for (const auto* name : names) ImGui::TableSetupColumn(name);
         ImGui::TableHeadersRow();
@@ -341,7 +383,7 @@ public:
                 return std::pair{generation, inspect_driver_image(path, trace, name)};
             });
         }
-        field("Image path", driver.path);
+        field("Image path", driver.path, true);
         field("SCM service", service ? service->service_name : std::string{});
         field("Service name in SCM", service ? service->service_display : std::string{});
         field("SCM dependencies", service ? service->service_dependencies : std::string{});
@@ -368,11 +410,11 @@ public:
             field("Manufacturer", identity_.company);
             field("File version", identity_.version);
             field("Architecture", identity_.architecture);
-            field("SHA-256", identity_.sha256);
+            field("SHA-256", identity_.sha256, true);
             field("Signature", identity_.signature);
             field("Signer", identity_.subject);
             field("Issuer", identity_.issuer);
-            field("PDB reference", identity_.pdb);
+            field("PDB reference", identity_.pdb, true);
             if (identity_.entry_rva) {
                 ImGui::Text("Entry point RVA  0x%X", *identity_.entry_rva);
                 if (driver.image && !driver.image->opaque)
@@ -391,9 +433,12 @@ public:
                 if (generation == generation_) symbols_ = std::move(resolved);
             } catch (...) { symbols_.clear(); }
         }
-        if (driver.hotspots.empty()) { ImGui::TextDisabled("No sampled image offsets are available."); return; }
-        search_.Draw("Search RVA or symbol");
-        ImGui::SameLine();
+        if (driver.hotspots.empty()) {
+            ui::empty_state("No sampled instruction sites", "Collect CPU samples to investigate functions within this image.");
+            return;
+        }
+        ImGui::TextDisabled("Filter RVA or symbol");
+        search_.Draw("##driver-function-filter", ImGui::GetContentRegionAvail().x);
         ImGui::BeginDisabled(path_.empty() || path_.starts_with(L"\\\\") || symbol_task_.valid());
         if (ImGui::Button("Resolve local symbols")) {
             symbol_task_ = std::async(std::launch::async, [generation = generation_, path = path_,
@@ -406,7 +451,8 @@ public:
             });
         }
         ImGui::EndDisabled();
-        ImGui::TextDisabled("ETW sampled instruction sites. Inclusive counts cover matched stack records.");
+        ui::badge("Sampled instruction sites", ui::Tone::info);
+        ImGui::TextWrapped("Exclusive counts identify instruction sites in this image. Inclusive counts require matching stack records.");
         if (driver.dropped_detail) ImGui::TextDisabled("%llu detail records exceeded a retention limit.",
             number(driver.dropped_detail));
         std::vector<const DriverHotspot*> order;
@@ -414,7 +460,7 @@ public:
         std::ranges::sort(order, [](const auto* a, const auto* b) {
             return std::tie(a->exclusive, a->inclusive, a->rva) > std::tie(b->exclusive, b->inclusive, b->rva);
         });
-        if (ImGui::BeginTable("functions", 5, table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 330))) {
+        if (ImGui::BeginTable("functions", 5, table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, table_height(360)))) {
             ImGui::TableSetupColumn("RVA"); ImGui::TableSetupColumn("PE stamp");
             ImGui::TableSetupColumn("Exclusive"); ImGui::TableSetupColumn("Inclusive"); ImGui::TableSetupColumn("Symbol");
             ImGui::TableHeadersRow();
@@ -424,7 +470,16 @@ public:
                 const auto symbol = symbols_.find({point->stamp, point->size, point->rva});
                 const auto name = symbol == symbols_.end() ? "" : symbol->second.name.c_str();
                 if (!search_.PassFilter(offset) && (!*name || !search_.PassFilter(name))) continue;
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(offset);
+                ImGui::PushID(static_cast<int>(point->stamp));
+                ImGui::PushID(offset);
+                ImGui::TableNextColumn();
+                ImGui::PushFont(ui::monospace());
+                ImGui::TextUnformatted(offset);
+                ImGui::PopFont();
+                if (ImGui::BeginPopupContextItem("Copy RVA")) {
+                    if (ImGui::MenuItem("Copy RVA")) ImGui::SetClipboardText(offset);
+                    ImGui::EndPopup();
+                }
                 ImGui::TableNextColumn(); ImGui::Text("%08X", point->stamp);
                 ImGui::TableNextColumn(); ImGui::Text("%llu", number(point->exclusive));
                 ImGui::TableNextColumn();
@@ -434,6 +489,8 @@ public:
                 if (*name) ImGui::Text("%s + 0x%llX%s", name, number(symbol->second.displacement),
                     symbol->second.export_only ? " (export)" : "");
                 else ImGui::TextDisabled("Unresolved");
+                ImGui::PopID();
+                ImGui::PopID();
             }
             ImGui::EndTable();
         }
@@ -445,21 +502,22 @@ public:
             timeline_total_ = snapshot.total;
             timeline_finished_ = snapshot.finished;
         }
-        if (ImGui::Button(paused_ ? "Resume" : "Pause")) {
+        if (ImGui::Button(paused_ ? "Resume view" : "Pause view")) {
             paused_ = !paused_;
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pause presentation only. Collection continues.");
         ImGui::SameLine();
         ImGui::Checkbox("Bookmarks only", &only_marked_);
-        ImGui::SameLine();
-        timeline_filter_.Draw("Filter kind, ID, RVA or provenance");
+        ImGui::TextDisabled("Filter kind, ID, RVA or provenance");
+        timeline_filter_.Draw("##driver-timeline-filter", ImGui::GetContentRegionAvail().x);
         const auto& rows = timeline_;
-        if (rows.empty()) { ImGui::TextDisabled("No attributable retained events."); return; }
-        ImGui::SetNextItemWidth(125);
+        if (rows.empty()) { ui::empty_state("No attributable retained events", "The current capture has no retained events associated with this image."); return; }
+        ImGui::SetNextItemWidth(125.f * ui::scale());
         ImGui::DragFloat("Latest seconds", &range_seconds_, .25f, 0.f, 1e6f, "%.2f",
                          ImGuiSliderFlags_AlwaysClamp);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use zero for the entire retained interval.");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(125);
+        if (ImGui::GetContentRegionAvail().x > 280.f * ui::scale()) ImGui::SameLine();
+        ImGui::SetNextItemWidth(125.f * ui::scale());
         ImGui::DragFloat("Min duration (us)", &minimum_duration_, 1.f, 0.f, 1e9f, "%.1f",
                          ImGuiSliderFlags_AlwaysClamp);
         const auto included = [&](const TimelineRow& row) {
@@ -493,7 +551,7 @@ public:
         if (!export_status_.empty()) { ImGui::SameLine(); ImGui::TextDisabled("%s", export_status_.c_str()); }
         ImGui::TextDisabled("%zu retained matches · covering %.3f to %.3f s", rows.size(),
             rows.back().event.seconds, rows.front().event.seconds);
-        if (!ImGui::BeginTable("driver-timeline", 6, table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 320))) return;
+        if (!ImGui::BeginTable("driver-timeline", 6, table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, table_height(360)))) return;
         ImGui::TableSetupColumn("Bookmark"); ImGui::TableSetupColumn("Time (s)");
         ImGui::TableSetupColumn("Event"); ImGui::TableSetupColumn("CPU");
         ImGui::TableSetupColumn("PID / TID"); ImGui::TableSetupColumn("Duration");
@@ -526,7 +584,7 @@ public:
 private:
     static void image_names(const char* title, const std::vector<std::string>& values) {
         if (values.empty() || !ImGui::TreeNode(title, "%s (%zu)", title, values.size())) return;
-        if (ImGui::BeginChild(title, ImVec2(0, 170), ImGuiChildFlags_Borders)) {
+        if (ImGui::BeginChild(title, ImVec2(0, 170.f * ui::scale()), ImGuiChildFlags_Borders)) {
             ImGuiListClipper clipper;
             clipper.Begin(static_cast<int>(values.size()));
             while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
@@ -616,22 +674,27 @@ struct FlameNode {
 };
 
 void flame_level(const FlameNode& root, ImVec2 origin, float width, unsigned depth) {
-    if (width < 2.f || !root.count || depth >= 16) return;
+    if (width < 2.f * ui::scale() || !root.count || depth >= 16) return;
     auto* draw = ImGui::GetWindowDrawList();
     for (const auto& [location, frame] : root.children) {
         const float span = width * static_cast<float>(double(frame.count) / root.count);
-        const ImVec2 end{origin.x + span, origin.y + 21};
-        const auto hue = static_cast<float>((location.second >> 3) % 80) / 80.f;
-        if (span >= 2.f) {
-            draw->AddRectFilled(origin, ImVec2(end.x - 1, end.y - 1),
-                ImGui::ColorConvertFloat4ToU32({.29f + hue * .32f, .24f + hue * .25f, .48f + hue * .27f, 1.f}));
+        const ImVec2 end{origin.x + span, origin.y + 22.f * ui::scale()};
+        const auto& color = ui::colors().series[(location.second >> 3) % ui::colors().series.size()];
+        const auto& surface = ui::colors().surface;
+        const ImVec4 fill{surface.x + (color.x - surface.x) * .28f,
+                          surface.y + (color.y - surface.y) * .28f,
+                          surface.z + (color.z - surface.z) * .28f, 1};
+        if (span >= 2.f * ui::scale()) {
+            draw->AddRectFilled(origin, ImVec2(end.x - ui::scale(), end.y - ui::scale()),
+                ImGui::GetColorU32(fill));
             if (ImGui::IsMouseHoveringRect(origin, end)) ImGui::SetTooltip("RVA 0x%llX · stamp %08X · %llu samples",
                 number(location.second), location.first, number(frame.count));
-            if (span > 55.f) {
+            if (span > 55.f * ui::scale()) {
                 char text[24]{};
                 std::snprintf(text, sizeof(text), "0x%llX", number(location.second));
                 draw->PushClipRect(origin, end, true);
-                draw->AddText(ImVec2(origin.x + 3, origin.y + 2), IM_COL32_WHITE, text);
+                draw->AddText(ImVec2(origin.x + 3.f * ui::scale(), origin.y + 2.f * ui::scale()),
+                    ImGui::GetColorU32(ui::colors().text), text);
                 draw->PopClipRect();
             }
             flame_level(frame, {origin.x, end.y}, span, depth + 1);
@@ -641,10 +704,14 @@ void flame_level(const FlameNode& root, ImVec2 origin, float width, unsigned dep
 }
 
 void stacks(const DriverUsage& driver) {
-    if (driver.stacks.empty()) { ImGui::TextDisabled("No matching CPU stacks. Use a stack-enabled capture."); return; }
+    if (driver.stacks.empty()) {
+        ui::empty_state("No matching CPU stacks", "Use a stack-enabled capture to inspect sampled call paths within this image.");
+        return;
+    }
     static bool bottom_up{};
     ImGui::Checkbox("Bottom-up (sample site first)", &bottom_up);
-    ImGui::TextDisabled("Frame widths represent sampled stacks. This view shows frames within the selected image.");
+    ui::badge("Sampled call paths", ui::Tone::info);
+    ImGui::TextWrapped("Frame widths represent sampled stacks within the selected image. They do not measure invocation counts or exact execution time.");
     FlameNode root;
     std::size_t levels{};
     for (const auto& stack : driver.stacks) {
@@ -659,15 +726,15 @@ void stacks(const DriverUsage& driver) {
     }
     const auto origin = ImGui::GetCursorScreenPos();
     const auto width = ImGui::GetContentRegionAvail().x;
-    ImGui::InvisibleButton("##flame", ImVec2(width, static_cast<float>(levels) * 21.f));
+    ImGui::InvisibleButton("##flame", ImVec2(width, static_cast<float>((std::min)(levels, std::size_t{16})) * 22.f * ui::scale()));
     flame_level(root, origin, width, 0);
 }
 
 void anomalies(const DriverUsage& driver, const DriverReport& report) {
     static float dpc_us = 100.f, isr_us = 25.f;
-    ImGui::SetNextItemWidth(130);
+    ImGui::SetNextItemWidth(130.f * ui::scale());
     ImGui::DragFloat("DPC threshold (us)", &dpc_us, 1.f, 1.f, 1e6f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SetNextItemWidth(130);
+    ImGui::SetNextItemWidth(130.f * ui::scale());
     ImGui::DragFloat("ISR threshold (us)", &isr_us, 1.f, 1.f, 1e6f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
     bool finding{};
     const auto check = [&](const DriverLatency& timing, float limit, const char* label) {
@@ -702,7 +769,7 @@ void anomalies(const DriverUsage& driver, const DriverReport& report) {
                     finding = true;
                     ImGui::Text("CPU spike at %.0f s · estimated %.2f%% · rolling median %.2f%% · threshold %.2f%%",
                         latest.second, *latest.capacity_percent, stats->p50, threshold);
-                    ImGui::TextDisabled("Sampled estimate. Check workload changes and the Functions tab for observed sites.");
+                    ImGui::TextWrapped("Sampled estimate. Check workload changes and Performance > Functions for observed sites.");
                 }
             }
         }
@@ -753,7 +820,7 @@ void interrupt_details(const DriverUsage& driver, const DriverReport& report) {
     ImGui::TextDisabled("ETW interval elapsed time. Queue delay unavailable.");
     history(driver, true);
     if (!driver.interrupt_routines.empty() && ImGui::BeginTable("interrupt-routines", 5,
-            table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, 180))) {
+            table_style | ImGuiTableFlags_ScrollY, ImVec2(-1, table_height(220)))) {
         for (const auto* name : {"Kind", "Routine RVA", "PE stamp", "Occurrences", "Elapsed (ms)"})
             ImGui::TableSetupColumn(name);
         ImGui::TableHeadersRow();
@@ -784,6 +851,7 @@ void interrupt_details(const DriverUsage& driver, const DriverReport& report) {
 }
 
 void storage_context(const Snapshot& snapshot) {
+    ui::badge("System context", ui::Tone::neutral);
     ImGui::TextWrapped("Per-driver storage throughput, queue depth, minifilter callback cost and I/O status are unavailable.");
     if (snapshot.disks.empty() || !snapshot.counts[static_cast<std::size_t>(Track::storage)]) {
         ImGui::TextDisabled("No system disk transfers were observed in this capture.");
@@ -795,15 +863,20 @@ void storage_context(const Snapshot& snapshot) {
         read.push_back(point.read_bytes_per_second / 1048576.);
         write.push_back(point.write_bytes_per_second / 1048576.);
     }
-    if (ImPlot::BeginPlot("Observed system disk throughput", ImVec2(-1, 220))) {
+    if (ImPlot::BeginPlot("Observed system disk throughput", ImVec2(-1, 200.f * ui::scale()))) {
         ImPlot::SetupAxes("Trace time (s)", "MiB/s");
+        ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_Horizontal);
+        ImPlot::SetupAxisFormat(ImAxis_X1, "%.1f s");
+        ImPlot::SetNextLineStyle(ui::colors().series[2], 1.7f * ui::scale());
         ImPlot::PlotLine("Reads", times.data(), read.data(), static_cast<int>(times.size()));
+        ImPlot::SetNextLineStyle(ui::colors().series[3], 1.7f * ui::scale());
         ImPlot::PlotLine("Writes", times.data(), write.data(), static_cast<int>(times.size()));
         ImPlot::EndPlot();
     }
 }
 
 void network_context(const Snapshot& snapshot) {
+    ui::badge("System context", ui::Tone::neutral);
     ImGui::TextWrapped("These TCP/UDP byte records describe the system. Filter and interface ownership are unavailable here.");
     if (snapshot.network.empty()) { ImGui::TextDisabled("No retained network transfers."); return; }
     std::uint64_t received{}, sent{};
@@ -824,42 +897,97 @@ void draw_driver_profile(const Snapshot& snapshot, const DriverUsage& driver, co
     static Inspector view;
     view.use(driver, image, snapshot.trace.origin, service);
     const auto& report = snapshot.driver_profile;
-    if (!ImGui::BeginTabBar("driver-profile", ImGuiTabBarFlags_FittingPolicyScroll)) return;
-    if (ImGui::BeginTabItem("Overview")) {
+    constexpr std::array sections{"Overview", "Performance", "Memory", "I/O", "Timeline", "Metadata", "Measurement details"};
+    const auto section_id = ImGui::GetID("driver-investigation-section");
+    int section = ImGui::GetStateStorage()->GetInt(section_id, 0);
+    ImGui::TextDisabled("Investigation");
+    ImGui::SetNextItemWidth((std::min)(ImGui::GetContentRegionAvail().x, 280.f * ui::scale()));
+    if (ImGui::Combo("##driver-investigation-section", &section, sections.data(), static_cast<int>(sections.size())))
+        ImGui::GetStateStorage()->SetInt(section_id, section);
+    ImGui::Spacing();
+    if (report.partial) {
+        ui::badge("Partial capture", ui::Tone::warning);
+        ImGui::TextWrapped("Loss or correlation limits affected this trace. Values cover delivered and attributable observations.");
+    }
+    switch (section) {
+    case 0:
         overview(driver, report, service);
-        ImGui::EndTabItem();
-    }
-    if (ImGui::BeginTabItem("CPU")) { cpu(driver, report); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Memory")) { memory(driver, report); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("I/O")) { io(driver, report); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Network")) { network_context(snapshot); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Storage")) { storage_context(snapshot); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("DPC and ISR")) { interrupt_details(driver, report); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Threads")) {
-        if (driver.thread_ids.empty()) ImGui::TextDisabled("Sampled thread identities unavailable.");
-        else ImGui::Text("%zu thread IDs observed at exclusive instruction sites", driver.thread_ids.size());
-        ImGui::TextDisabled("Thread IDs can be reused. Wait and lock ownership are unavailable per driver.");
-        if (ImGui::BeginChild("driver-thread-ids", ImVec2(0, 200), ImGuiChildFlags_Borders)) {
-            ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(driver.thread_ids.size()));
-            while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
-                ImGui::Text("TID %u", driver.thread_ids[i]);
+        break;
+    case 1:
+        if (ImGui::BeginTabBar("driver-performance", ImGuiTabBarFlags_FittingPolicyScroll)) {
+            if (ImGui::BeginTabItem("CPU")) { cpu(driver, report); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("DPC and ISR")) { interrupt_details(driver, report); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Functions")) { view.functions(driver); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Call stacks")) { stacks(driver); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Threads")) {
+                ui::badge("Sampled identity", ui::Tone::info);
+                if (driver.thread_ids.empty()) ui::empty_state("No sampled thread identities", "No exclusive instruction samples identify a thread in this image.");
+                else ImGui::TextWrapped("%zu thread IDs observed at exclusive instruction sites", driver.thread_ids.size());
+                ImGui::TextWrapped("Thread IDs can be reused. Wait and lock ownership are unavailable per driver.");
+                if (ImGui::BeginChild("driver-thread-ids", ImVec2(0, table_height(240)), ImGuiChildFlags_Borders)) {
+                    ImGui::PushFont(ui::monospace());
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(driver.thread_ids.size()));
+                    while (clipper.Step()) for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+                        ImGui::Text("TID %u", driver.thread_ids[i]);
+                    ImGui::PopFont();
+                }
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Hardware")) { hardware(driver); ImGui::EndTabItem(); }
+            ImGui::EndTabBar();
         }
-        ImGui::EndChild();
-        ImGui::EndTabItem();
+        break;
+    case 2:
+        memory(driver, report);
+        break;
+    case 3:
+        if (ImGui::BeginTabBar("driver-io", ImGuiTabBarFlags_FittingPolicyScroll)) {
+            if (ImGui::BeginTabItem("IRP dispatch")) { io(driver, report); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Network context")) { network_context(snapshot); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Storage context")) { storage_context(snapshot); ImGui::EndTabItem(); }
+            ImGui::EndTabBar();
+        }
+        break;
+    case 4:
+        view.timeline(snapshot, driver);
+        break;
+    case 5:
+        if (ImGui::BeginTabBar("driver-metadata", ImGuiTabBarFlags_FittingPolicyScroll)) {
+            if (ImGui::BeginTabItem("Information")) { view.identity(driver, service); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Dependencies")) {
+                field("SCM dependencies", service ? service->service_dependencies : std::string{});
+                ImGui::TextWrapped("Device object and device stack associations are unavailable.");
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+        break;
+    default:
+        ui::section_heading("Measurement details", "Interpret each value using its source and coverage.");
+        if (ImGui::BeginTable("driver-measurement-sources", 2, table_style)) {
+            ImGui::TableSetupColumn("Measurement");
+            ImGui::TableSetupColumn("Source and limitation");
+            ImGui::TableHeadersRow();
+            constexpr std::array<std::pair<const char*, const char*>, 6> methods{{
+                {"CPU capacity", "Sampled estimate from ETW intervals and processor count."},
+                {"Sample share", "This image's exclusive samples divided by delivered samples."},
+                {"Pool ownership", "Inferred from allocation stacks; only observed allocations are tracked."},
+                {"DPC / ISR", "Attributed ETW routine elapsed time; preemption may contribute."},
+                {"IRP dispatch", "Matched dispatch call/return wall time; completion and throughput unavailable."},
+                {"Network / storage", "System context; no per-driver ownership is claimed."}
+            }};
+            for (const auto& [label, detail] : methods) {
+                ImGui::TableNextColumn(); ImGui::TextWrapped("%s", label);
+                ImGui::TableNextColumn(); ImGui::TextWrapped("%s", detail);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::SeparatorText("Threshold findings");
+        anomalies(driver, report);
+        break;
     }
-    if (ImGui::BeginTabItem("Functions")) { view.functions(driver); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Call stacks")) { stacks(driver); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Timeline")) { view.timeline(snapshot, driver); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Driver information")) { view.identity(driver, service); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Anomalies")) { anomalies(driver, report); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Hardware")) { hardware(driver); ImGui::EndTabItem(); }
-    if (ImGui::BeginTabItem("Devices and dependencies")) {
-        field("SCM dependencies", service ? service->service_dependencies : std::string{});
-        ImGui::TextWrapped("Device object and device stack associations are unavailable.");
-        ImGui::EndTabItem();
-    }
-    ImGui::EndTabBar();
 }
 
 }

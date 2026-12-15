@@ -1,0 +1,29 @@
+{
+  "TimestampUtc": "2026-12-15T07:50:53.5960501Z",
+  "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+  "SHA256": "1AB3A203F7B5C7870C387CBD3BB9D89F7DC81743294347AC3513E4DB191E439E",
+  "IsolatedLocalAppData": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\interaction-profile-99f9a61fdef944eaa90803954db0e566",
+  "Width": 1280,
+  "Height": 800,
+  "Scope": "Keyboard navigation and isolated appearance profiles; no collector feed or privileged actions",
+  "ProfilesOnly": true,
+  "AppearanceProfiles": "Settings screenshots load actual isolated preferences; they do not prove mouse interaction with each appearance control.",
+  "Records": [
+    {
+      "Action": "Owned test shutdown",
+      "ExitCode": 0,
+      "Passed": true
+    },
+    {
+      "Action": "Owned test shutdown",
+      "ExitCode": 0,
+      "Passed": true
+    },
+    {
+      "Action": "Owned test shutdown",
+      "ExitCode": 0,
+      "Passed": true
+    }
+  ],
+  "VisualReview": "Screenshots require human/agent review; injection or saved-page checks alone do not prove visual correctness."
+}

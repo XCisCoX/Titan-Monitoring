@@ -15,8 +15,10 @@ public:
     ProcessIcons(const ProcessIcons&) = delete;
     ProcessIcons& operator=(const ProcessIcons&) = delete;
 
-    // Call while drawing the GUI. Use a trusted live Win32 executable path or an empty view.
-    void draw(std::wstring_view path);
+    // Accepts live DOS, NT device, SystemRoot and DOS namespace image paths.
+    // Returns true when the actual executable icon is ready; false draws the
+    // neutral fallback while the bounded background loader resolves the image.
+    bool draw(std::wstring_view path);
 
 private:
     struct State;

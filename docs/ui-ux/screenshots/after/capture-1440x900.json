@@ -1,0 +1,158 @@
+[
+  {
+    "Screen": "processes-instrument",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\processes-instrument-1440x900.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 900,
+    "WindowAvailableMs": 131.3,
+    "WorkingSetBytes": 43388928,
+    "CapturedUtc": "2026-12-15T07:47:23.6651454Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "network-instrument",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\network-instrument-1440x900.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 900,
+    "WindowAvailableMs": 135.8,
+    "WorkingSetBytes": 42799104,
+    "CapturedUtc": "2026-12-15T07:47:27.6993581Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "timeline-instrument",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\timeline-instrument-1440x900.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 900,
+    "WindowAvailableMs": 169.2,
+    "WorkingSetBytes": 43499520,
+    "CapturedUtc": "2026-12-15T07:47:31.9111557Z",
+    "Arguments": [
+      "--open",
+      "Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl",
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Repository ETL sample replay"
+  },
+  {
+    "Screen": "drivers-instrument",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\drivers-instrument-1440x900.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 900,
+    "WindowAvailableMs": 279.7,
+    "WorkingSetBytes": 43393024,
+    "CapturedUtc": "2026-12-15T07:47:36.1106896Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "settings-instrument",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\settings-instrument-1440x900.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 900,
+    "WindowAvailableMs": 189.4,
+    "WorkingSetBytes": 42889216,
+    "CapturedUtc": "2026-12-15T07:47:40.059724Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "overview-instrument",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\overview-instrument-1440x900.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 900,
+    "WindowAvailableMs": 450.7,
+    "WorkingSetBytes": 43360256,
+    "CapturedUtc": "2026-12-15T07:49:03.0941265Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "processes-electric",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\processes-electric-1440x854.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-dashboard\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 854,
+    "WindowAvailableMs": 524.8,
+    "WorkingSetBytes": 48496640,
+    "CapturedUtc": "2026-12-15T08:29:00.8457402Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "WarmupSeconds": 4,
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "overview-electric",
+    "Theme": "dark",
+    "Density": "compact",
+    "Collapsed": false,
+    "File": "docs\\ui-ux\\screenshots\\after\\overview-electric-1440x854.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-dashboard\\bin\\TitanDashboard.exe",
+    "Revision": "4d34890+working-tree",
+    "Width": 1440,
+    "Height": 854,
+    "WindowAvailableMs": 485.3,
+    "WorkingSetBytes": 46694400,
+    "CapturedUtc": "2026-12-15T08:32:48.9669096Z",
+    "Arguments": [
+      "--smoke-ms",
+      "25000"
+    ],
+    "WarmupSeconds": 4,
+    "DataMode": "Local counters; no service subscription"
+  }
+]

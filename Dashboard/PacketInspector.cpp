@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 
 #include "Dashboard/PacketInspector.hpp"
+#include "Dashboard/Theme.hpp"
 #include "Dashboard/Native.hpp"
 #include "Dashboard/PacketDecode.hpp"
 #include "Dashboard/PacketFile.hpp"
@@ -369,16 +370,19 @@ public:
         }
         draw_tls_key_log_help();
         ImGui::Spacing();
-        ImGui::SeparatorText("Packet inspection");
+        ui::page_heading("Packet inspection", "Selected process observations and local capture analysis");
         if (target_) {
             ImGui::Text("%s   |   PID %lu", target_->label.c_str(), static_cast<unsigned long>(target_->identity.pid));
             draw_capture_controls();
         } else if (!file_.empty()) {
             ImGui::TextWrapped("%s", utf8(file_.wstring()).c_str());
         }
-        if (!notice_.empty()) ImGui::TextWrapped("%s", notice_.c_str());
+        if (!notice_.empty()) { ui::badge("Inspection notice", ui::Tone::warning); ImGui::TextWrapped("%s", notice_.c_str()); }
         const auto data = capture_view_.load();
         if (data && !data->message.empty()) ImGui::TextWrapped("%s", data->message.c_str());
+        if (!data) ui::empty_state(target_ ? "Ready for process capture" : "Reading capture", target_ ?
+            "Choose a duration and start capture to observe supported traffic. No packet data is fabricated." :
+            "The selected file is being read in the background. Bounded previews protect responsiveness.");
         if (data) {
             if (target_) {
                 ImGui::Checkbox("Follow newest payload", &follow_);
@@ -528,6 +532,7 @@ private:
     }
 
     void draw_capture_controls() {
+        ui::badge("Process-scoped WFP observations", ui::Tone::info);
         ImGui::TextDisabled("Start capture, then open a new connection in this process.");
         const bool running = capturing_.load();
         ImGui::BeginDisabled(running);
@@ -543,7 +548,7 @@ private:
         ImGui::SameLine();
         if (running) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - capture_started_).count();
-            ImGui::Text("Live  |  %lld s left", static_cast<long long>(std::max<std::int64_t>(0, duration_ - elapsed)));
+            ImGui::TextColored(ui::colors().success, "Capturing  |  %lld s left", static_cast<long long>(std::max<std::int64_t>(0, duration_ - elapsed)));
         } else ImGui::TextDisabled("Observed bytes stay in this inspection session.");
     }
 
@@ -567,7 +572,7 @@ private:
         }
         if (view.frames > view.rows.size())
             ImGui::TextDisabled("Showing the last %zu packets read.", view.rows.size());
-        const auto height = std::clamp(ImGui::GetContentRegionAvail().y * .45f, 115.f, 260.f);
+        const auto height = std::clamp(ImGui::GetContentRegionAvail().y * .45f, 115.f * ui::scale(), 260.f * ui::scale());
         if (ImGui::BeginTable(live ? "WfpPacketsReadable" : "CapturedPackets", live ? 9 : 7,
                              ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp, ImVec2(-1, height))) {
@@ -640,6 +645,9 @@ private:
         }
         if (ImGui::BeginTabBar("WfpPacketDetail")) {
             if (ImGui::BeginTabItem("Payload text")) {
+                ImGui::BeginDisabled(selected_payload_.empty());
+                if (ImGui::SmallButton("Copy payload text")) ImGui::SetClipboardText(selected_payload_.c_str());
+                ImGui::EndDisabled();
                 const auto bytes = payload(selected);
                 if (!bytes || bytes->empty()) ImGui::TextDisabled("This observation has no readable payload.");
                 else {

@@ -1,0 +1,19 @@
+{
+  "Screen": "processes-instrument-collapsed",
+  "Theme": "dark",
+  "Density": "compact",
+  "Collapsed": true,
+  "File": "docs\\ui-ux\\screenshots\\after\\processes-instrument-collapsed-1024x720.png",
+  "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-full\\cmake-portable-Release\\bin\\TitanDashboard.exe",
+  "Revision": "4d34890+working-tree",
+  "Width": 1024,
+  "Height": 720,
+  "WindowAvailableMs": 173.1,
+  "WorkingSetBytes": 38903808,
+  "CapturedUtc": "2026-12-15T07:50:12.1881320Z",
+  "Arguments": [
+    "--smoke-ms",
+    "25000"
+  ],
+  "DataMode": "Local counters; no service subscription"
+}

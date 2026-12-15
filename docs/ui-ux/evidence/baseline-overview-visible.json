@@ -1,0 +1,120 @@
+{
+  "TimestampUtc": "2026-12-13T14:30:22.3025237Z",
+  "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\baseline\\TitanDashboard.exe",
+  "SHA256": "11CD8EA768BF2F788EBA370935924A898F52A6FB4203C6795B0DCDB7051835D0",
+  "Revision": "4d34890",
+  "Workspace": "Overview",
+  "Arguments": [
+    "--smoke-ms",
+    "12000"
+  ],
+  "Source": "Local counters; no collector feed",
+  "RequestedPresentationState": "Visible",
+  "VisibleAtSamplingStart": true,
+  "MinimizedAtSamplingStart": false,
+  "WindowWidth": 1280,
+  "WindowHeight": 720,
+  "Dpi": 96,
+  "LogicalProcessors": 2,
+  "WindowsVersion": "Microsoft Windows NT 10.0.19045.0",
+  "LaunchToNativeWindowMs": 60.157,
+  "RequestedSmokeSeconds": 12,
+  "WarmupSeconds": 2,
+  "SampleCount": 9,
+  "ExitCode": 0,
+  "CpuPercentOfMachineMean": 0.0,
+  "WorkingSetBytesMean": 34558862.222222224,
+  "PrivateBytesMean": 14794752.0,
+  "Samples": [
+    {
+      "ElapsedSeconds": 3.1553292,
+      "IntervalSeconds": 1.0121869000000001,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34467840,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 4.2365453,
+      "IntervalSeconds": 1.0812161000000002,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34496512,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 5.2526059,
+      "IntervalSeconds": 1.0160605999999994,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34496512,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 6.2831428,
+      "IntervalSeconds": 1.0305369000000004,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34529280,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 7.2827091,
+      "IntervalSeconds": 0.9995662999999997,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34529280,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 8.2979392,
+      "IntervalSeconds": 1.0152301000000001,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34529280,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 9.2995055,
+      "IntervalSeconds": 1.0015663000000004,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34660352,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 10.3145699,
+      "IntervalSeconds": 1.0150644,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34660352,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    },
+    {
+      "ElapsedSeconds": 11.3299064,
+      "IntervalSeconds": 1.0153365,
+      "CpuSeconds": 0.390625,
+      "CpuPercentOfMachine": 0.0,
+      "WorkingSetBytes": 34660352,
+      "PrivateBytes": 14794752,
+      "Handles": 363,
+      "Threads": 10
+    }
+  ]
+}

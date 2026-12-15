@@ -1,0 +1,84 @@
+[
+  {
+    "Screen": "processes",
+    "File": "docs\\ui-ux\\screenshots\\before\\processes-1280x800.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\baseline\\TitanDashboard.exe",
+    "Width": 1280,
+    "Height": 800,
+    "WindowAvailableMs": 166.6,
+    "WorkingSetBytes": 36749312,
+    "CapturedUtc": "2026-12-13T14:24:44.6745956Z",
+    "Arguments": [
+      "--activity",
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "network",
+    "File": "docs\\ui-ux\\screenshots\\before\\network-1280x800.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\baseline\\TitanDashboard.exe",
+    "Width": 1280,
+    "Height": 800,
+    "WindowAvailableMs": 119.6,
+    "WorkingSetBytes": 34983936,
+    "CapturedUtc": "2026-12-13T14:24:47.6522807Z",
+    "Arguments": [
+      "--network-activity",
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "timeline",
+    "File": "docs\\ui-ux\\screenshots\\before\\timeline-1280x800.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\baseline\\TitanDashboard.exe",
+    "Width": 1280,
+    "Height": 800,
+    "WindowAvailableMs": 128.4,
+    "WorkingSetBytes": 35471360,
+    "CapturedUtc": "2026-12-13T14:24:50.6211665Z",
+    "Arguments": [
+      "--open",
+      "Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl",
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Repository ETL sample replay"
+  },
+  {
+    "Screen": "drivers",
+    "File": "docs\\ui-ux\\screenshots\\before\\drivers-1280x800.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\baseline\\TitanDashboard.exe",
+    "Width": 1280,
+    "Height": 800,
+    "WindowAvailableMs": 153.6,
+    "WorkingSetBytes": 35860480,
+    "CapturedUtc": "2026-12-13T14:24:53.6769882Z",
+    "Arguments": [
+      "--drivers",
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  },
+  {
+    "Screen": "process-details",
+    "File": "docs\\ui-ux\\screenshots\\before\\process-details-1280x800.png",
+    "Executable": "C:\\Users\\parvizi\\Desktop\\Titan Monitoring\\build-ui-ux\\baseline\\TitanDashboard.exe",
+    "Width": 1280,
+    "Height": 800,
+    "WindowAvailableMs": 140.8,
+    "WorkingSetBytes": 35586048,
+    "CapturedUtc": "2026-12-13T14:24:56.7805685Z",
+    "Arguments": [
+      "--inspect-pid",
+      "3612",
+      "--smoke-ms",
+      "25000"
+    ],
+    "DataMode": "Local counters; no service subscription"
+  }
+]

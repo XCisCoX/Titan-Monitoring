@@ -42,6 +42,10 @@ struct NetworkPoint {
     std::int64_t generation{};
     std::uint64_t bytes{};
     bool incoming{};
+    // True when an endpoint is a loopback address. Physical adapter counters
+    // never see this traffic, which is why the two totals can legitimately
+    // differ in either direction.
+    bool loopback{};
     std::string app, endpoints;
 };
 struct ProcessDiskPoint {

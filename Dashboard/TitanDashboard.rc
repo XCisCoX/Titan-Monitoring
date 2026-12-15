@@ -1,1 +1,2 @@
 TITAN_DASHBOARD_ICON ICON "TitanDashboard.ico"
+TITAN_LOGO RCDATA "assets/titan-logo.png"

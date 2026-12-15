@@ -2,6 +2,7 @@
 #include "Dashboard/DriverProfileView.hpp"
 #include "Dashboard/Native.hpp"
 #include "Dashboard/Session.hpp"
+#include "Dashboard/Theme.hpp"
 
 #include "Shared/Utf.hpp"
 
@@ -342,15 +343,16 @@ std::vector<DriverUsage> running_driver_services() {
     return drivers;
 }
 
-void draw_driver_details(const Snapshot& snapshot, const DriverUsage& driver, bool dark, bool allow_actions,
-                         bool check_unload, std::span<const DriverUsage> services) {
-    const ImVec4 accent = dark ? ImVec4{.54f, .72f, .98f, 1.f} : ImVec4{.21f, .36f, .65f, 1.f};
+void draw_driver_details(const Snapshot& snapshot, const DriverUsage& driver, bool /*dark*/, bool allow_actions,
+                         bool check_unload, std::span<const DriverUsage> services, bool show_heading) {
     ImGui::PushID(driver.path.c_str());
     const auto basename = driver.path.find_last_of("/\\");
-    ImGui::SetWindowFontScale(1.45f);
-    ImGui::TextColored(accent, "%s", driver.path.c_str() + (basename == std::string::npos ? 0 : basename + 1));
-    ImGui::SetWindowFontScale(1.f);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", driver.path.c_str());
+    if (show_heading) {
+        ui::section_heading(driver.path.c_str() + (basename == std::string::npos ? 0 : basename + 1));
+        if (ImGui::SmallButton("Copy image path")) ImGui::SetClipboardText(driver.path.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", driver.path.c_str());
+        ImGui::Spacing();
+    }
     static DriverControlUi control;
     control.draw(driver.path, allow_actions, check_unload);
     auto local = driver_image_path(wide(driver.path));
