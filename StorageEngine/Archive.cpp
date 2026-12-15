@@ -14,6 +14,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <span>
 
 namespace titan {
@@ -233,28 +235,107 @@ ArchiveWriter::~ArchiveWriter() = default;
 
 void ArchiveWriter::append(const Event& event) { impl_->append(event); }
 
-void ArchiveWriter::finish(const TraceStats& stats) {
+void ArchiveWriter::finish(const TraceStats& stats, bool complete) {
     impl_->flush();
-    sqlite::Query query(impl_->db, "UPDATE trace SET complete=1,malformed=?,eventsLost=?,buffersLost=?,"
+    sqlite::Query query(impl_->db, "UPDATE trace SET complete=?,malformed=?,eventsLost=?,buffersLost=?,"
         "ordered=?,freq=?,origin=?,clock=?,lossKnown=?,forced=?,late=?,osMajor=?,osMinor=?,osBuild=?,"
         "processors=?,bootTime=?,startTime=? WHERE id=1");
-    query.bind_integer(1, static_cast<std::int64_t>(stats.malformed));
-    query.bind_integer(2, static_cast<std::int64_t>(stats.events_lost));
-    query.bind_integer(3, static_cast<std::int64_t>(stats.buffers_lost));
-    query.bind_integer(4, static_cast<std::int64_t>(stats.out_of_order));
-    query.bind_integer(5, stats.clock_frequency);
-    query.bind_integer(6, stats.origin);
-    query.bind_integer(7, stats.clock_type);
-    query.bind_integer(8, stats.loss_known);
-    query.bind_integer(9, static_cast<std::int64_t>(stats.reorder_forced));
-    query.bind_integer(10, static_cast<std::int64_t>(stats.late_delivered));
-    query.bind_integer(11, stats.os_major);
-    query.bind_integer(12, stats.os_minor);
-    query.bind_integer(13, stats.os_build);
-    query.bind_integer(14, stats.logical_processors);
-    query.bind_integer(15, stats.boot_filetime);
-    query.bind_integer(16, stats.start_filetime);
+    query.bind_integer(1, complete);
+    query.bind_integer(2, static_cast<std::int64_t>(stats.malformed));
+    query.bind_integer(3, static_cast<std::int64_t>(stats.events_lost));
+    query.bind_integer(4, static_cast<std::int64_t>(stats.buffers_lost));
+    query.bind_integer(5, static_cast<std::int64_t>(stats.out_of_order));
+    query.bind_integer(6, stats.clock_frequency);
+    query.bind_integer(7, stats.origin);
+    query.bind_integer(8, stats.clock_type);
+    query.bind_integer(9, stats.loss_known);
+    query.bind_integer(10, static_cast<std::int64_t>(stats.reorder_forced));
+    query.bind_integer(11, static_cast<std::int64_t>(stats.late_delivered));
+    query.bind_integer(12, stats.os_major);
+    query.bind_integer(13, stats.os_minor);
+    query.bind_integer(14, stats.os_build);
+    query.bind_integer(15, stats.logical_processors);
+    query.bind_integer(16, stats.boot_filetime);
+    query.bind_integer(17, stats.start_filetime);
     query.next();
+}
+
+void ArchiveWriter::attach_file(const std::string& name, const std::wstring& path) {
+    if (name.empty() || name.size() > 255 || name == "." || name == ".." ||
+        name.find_first_of("/\\:") != std::string::npos)
+        throw std::invalid_argument("Invalid attachment name");
+    std::ifstream input(std::filesystem::path(path), std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read packet log attachment");
+    impl_->db.sql("CREATE TABLE IF NOT EXISTS attachments(name BLOB NOT NULL,part INTEGER NOT NULL,"
+                  "raw INTEGER NOT NULL,payload BLOB NOT NULL,PRIMARY KEY(name,part));");
+    std::vector<char> raw(target_block);
+    std::vector<unsigned char> packed(ZSTD_compressBound(raw.size()));
+    std::int64_t part{};
+    impl_->db.sql("BEGIN IMMEDIATE;");
+    try {
+        do {
+            input.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+            const auto bytes = static_cast<std::size_t>(input.gcount());
+            if (input.bad() || (input.fail() && !input.eof())) throw std::runtime_error("Cannot read packet log");
+            const auto size = ZSTD_compress(packed.data(), packed.size(), raw.data(), bytes, 1);
+            if (ZSTD_isError(size)) throw std::runtime_error("Cannot compress packet log");
+            sqlite::Query row(impl_->db, "INSERT INTO attachments VALUES(?,?,?,?)");
+            row.bind_blob(1, name.data(), static_cast<int>(name.size()));
+            row.bind_integer(2, part++);
+            row.bind_integer(3, static_cast<std::int64_t>(bytes));
+            row.bind_blob(4, packed.data(), static_cast<int>(size));
+            row.next();
+        } while (!input.eof());
+        impl_->db.sql("COMMIT;");
+    } catch (...) { impl_->db.sql("ROLLBACK;"); throw; }
+}
+
+std::vector<std::string> archive_attachments(const std::wstring& path) {
+    sqlite::Connection db(path, sqlite::read_only);
+    if (scalar(db, "PRAGMA application_id;") != schema_id) throw std::runtime_error("Invalid TITAN archive");
+    sqlite::Query table(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'");
+    if (!table.next()) return {};
+    std::vector<std::string> result;
+    sqlite::Query rows(db, "SELECT DISTINCT name FROM attachments ORDER BY name");
+    while (rows.next()) {
+        const auto size = db.api.bytes(rows.query, 0);
+        if (size <= 0 || size > 255) throw std::runtime_error("Invalid attachment name");
+        result.emplace_back(static_cast<const char*>(db.api.blob(rows.query, 0)), size);
+    }
+    return result;
+}
+
+void extract_archive_attachment(const std::wstring& path, const std::string& name,
+                                const std::wstring& new_file) {
+    sqlite::Connection db(path, sqlite::read_only);
+    if (scalar(db, "PRAGMA application_id;") != schema_id) throw std::runtime_error("Invalid TITAN archive");
+    sqlite::Query rows(db, "SELECT part,raw,payload FROM attachments WHERE name=? ORDER BY part");
+    rows.bind_blob(1, name.data(), static_cast<int>(name.size()));
+    if (!rows.next()) throw std::runtime_error("Attachment not found");
+    reserve(new_file, maximum_block);
+    try {
+        std::ofstream output(std::filesystem::path(new_file), std::ios::binary);
+        if (!output) throw std::runtime_error("Cannot open attachment destination");
+        std::int64_t part{};
+        do {
+            const auto raw = rows.integer(1);
+            const auto size = db.api.bytes(rows.query, 2);
+            if (rows.integer(0) != part++ || raw < 0 || raw > static_cast<std::int64_t>(target_block) ||
+                size <= 0 || size > static_cast<int>(ZSTD_compressBound(target_block)))
+                throw std::runtime_error("Invalid attachment block");
+            std::vector<char> bytes(static_cast<std::size_t>(raw));
+            const auto decoded = ZSTD_decompress(bytes.data(), bytes.size(), db.api.blob(rows.query, 2), size);
+            if (ZSTD_isError(decoded) || decoded != bytes.size()) throw std::runtime_error("Corrupt attachment block");
+            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (!output) throw std::runtime_error("Cannot write attachment");
+        } while (rows.next());
+        output.close();
+        if (!output) throw std::runtime_error("Cannot finish attachment");
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove(std::filesystem::path(new_file), error);
+        throw;
+    }
 }
 
 TraceStats replay_archive(const std::wstring& path, const std::function<void(const Event&)>& sink,

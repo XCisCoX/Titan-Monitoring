@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Collector/Trace.hpp"
+#include "Dashboard/CaptureRecording.hpp"
+#include "Dashboard/ReportData.hpp"
 #include "Dashboard/DiskRates.hpp"
 #include "CorrelationEngine/Scheduling.hpp"
 #include "CorrelationEngine/DriverProfiler.hpp"
@@ -83,6 +85,13 @@ struct Snapshot {
     DWORD status{};
     bool finished{};
     bool cancelled{};
+    std::wstring recording_path;
+    bool recording_saved{};
+    std::string error;
+    std::vector<std::string> attachments;
+    std::shared_ptr<const ReportData> report;
+    std::uint64_t row_offset{};
+    bool paged{};
 };
 
 Track track_for(Kind kind) noexcept;
@@ -90,17 +99,27 @@ const char* track_name(Track track) noexcept;
 
 class Session {
 public:
-    explicit Session(TraceOptions options, std::wstring archive = {});
+    explicit Session(TraceOptions options, std::wstring archive = {}, RecordingOptions recording = {});
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
     void stop() noexcept;
+    void seek(double through, std::uint64_t row_offset = 0);
+    std::shared_ptr<RecordingChannel> recording_channel() const { return recording_channel_; }
     void set_refresh_interval(unsigned milliseconds) noexcept { refresh_ms_.store(milliseconds); }
 
 private:
-    void run(const TraceOptions& options, const std::wstring& archive, std::stop_token stop,
-             const std::shared_ptr<Snapshot>& failure) noexcept;
+    struct ReplayOptions {
+        double through{std::numeric_limits<double>::infinity()};
+        std::uint64_t row_offset{};
+        bool paged{};
+    };
+    void run(const TraceOptions& options, const std::wstring& archive, const RecordingOptions& recording, std::stop_token stop,
+             const std::shared_ptr<Snapshot>& failure, ReplayOptions replay) noexcept;
 
     std::atomic<std::shared_ptr<const Snapshot>> snapshot_;
     std::atomic_uint refresh_ms_{500};
+    TraceOptions replay_options_;
+    std::wstring replay_archive_;
+    std::shared_ptr<RecordingChannel> recording_channel_;
     std::jthread worker_;
 };
 

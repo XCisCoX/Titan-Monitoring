@@ -32,7 +32,9 @@
 #include <cstdio>
 #include <deque>
 #include <future>
+#include <filesystem>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -663,7 +665,30 @@ void heading(const char* label, float size) {
 
 class Performance::Impl {
 public:
-    Impl() : worker_([this](std::stop_token stop) { run(stop); }) {}
+    explicit Impl(bool view_only) : read_only_(view_only) {
+        if (!read_only_) worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+    }
+
+    void set_report_source(std::shared_ptr<const ReportData> source, bool view_only) {
+        if (read_only_ != view_only) {
+            worker_.request_stop();
+            if (worker_.joinable()) worker_.join();
+            snapshot_.store({});
+            close_details(); watched_.clear(); selection_.clear();
+            presentation_snapshot_.reset(); presentation_paused_ = false;
+            read_only_ = view_only;
+            if (!read_only_) worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+        }
+        if (report_ != source) {
+            report_ = std::move(source); report_dirty_ = true;
+            presentation_paused_ = false; presentation_snapshot_.reset();
+        }
+    }
+    void set_recording_channel(std::shared_ptr<RecordingChannel> channel) {
+        const auto previous = recording_channel_.exchange(channel);
+        if (previous != channel && channel && !read_only_)
+            if (const auto snapshot = snapshot_.load()) record_snapshot(*snapshot, channel);
+    }
 
     void set_device(ID3D11Device* device) {
         if (!icons_) icons_ = std::make_unique<ProcessIcons>(device);
@@ -674,7 +699,8 @@ public:
         inspect_packets_ = live_packets;
     }
 
-    bool detail_ready() const {
+    bool detail_ready() {
+        if (read_only_ && report_dirty_) prepare_report();
         const auto snapshot = snapshot_.load();
         return snapshot && detail_app_ && snapshot->detail.target.identity == detail_app_->identity() &&
             snapshot->detail.visible && !snapshot->detail.points.empty() &&
@@ -690,15 +716,18 @@ public:
     }
 
     std::optional<PacketTarget> take_packet_target() {
+        if (read_only_) { packet_target_.reset(); return {}; }
         return std::exchange(packet_target_, {});
     }
 
-    bool ready() const {
+    bool ready() {
+        if (read_only_ && report_dirty_) prepare_report();
         const auto snapshot = snapshot_.load();
         return snapshot && snapshot->samples.size() > 1 && snapshot->process_snapshot &&
             !snapshot->apps.empty() && std::isfinite(snapshot->samples.back().metrics[0].primary) &&
             std::isfinite(snapshot->samples.back().metrics[1].primary);
     }
+    bool report_view_only() const { return read_only_ && !worker_.joinable(); }
 
     void find_process(std::uint32_t pid) {
         close_details();
@@ -802,22 +831,25 @@ public:
         const float chip_height = ImGui::GetFrameHeight();
         const float chip_gap = 8.f * scale;
         if (ImGui::GetContentRegionAvail().x > 620.f * scale) {
-            const float start_width = ImGui::CalcTextSize("Start capture").x + 24.f * scale;
-            const float open_width = ImGui::CalcTextSize("Open recording...").x + 24.f * scale;
+            const auto* start_label = read_only_ ? "View only" : "Start capture";
+            const float start_width = ImGui::CalcTextSize(start_label).x + 24.f * scale;
+            const auto* open_label = read_only_ ? "Open report..." : "Report Viewer...";
+            const float open_width = ImGui::CalcTextSize(open_label).x + 24.f * scale;
             ImGui::SetCursorScreenPos({content_right - start_width - open_width - chip_gap,
                 head_row.y + (head_height - chip_height) * .5f});
-            // start_live() activates an existing live session or opens one; it
-            // is safe to offer while a capture is already running.
-            if (ui::action_chip("Start capture", true) && actions.start_capture) actions.start_capture();
+            // Opens category selection or focuses the recording already in progress.
+            ImGui::BeginDisabled(read_only_ || !actions.start_capture);
+            if (ui::action_chip(start_label, !read_only_) && actions.start_capture) actions.start_capture();
+            ImGui::EndDisabled();
             ImGui::SameLine(0, chip_gap);
-            if (ui::action_chip("Open recording...", false) && actions.open_recording) actions.open_recording();
+            if (ui::action_chip(open_label, false) && actions.open_recording) actions.open_recording();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open an ETL or .titan recording");
         }
         ImGui::SetCursorScreenPos(head_row);
         ImGui::BeginGroup();
         ImGui::TextColored(ui::colors().accent, "SYSTEM / PERFORMANCE");
         ui::display_text("Overview", 30.f);
-        ImGui::TextDisabled("Real-time system counters · 1 s sampling");
+        ImGui::TextDisabled(read_only_ ? "Recorded system counters · view only" : "Real-time system counters · 1 s sampling");
         ImGui::EndGroup();
         ImGui::SetCursorScreenPos({head_row.x, head_row.y + head_height + 6.f * scale});
         if (presentation_paused_) {
@@ -1216,7 +1248,8 @@ public:
             confirm_action();
             return false;
         }
-        ui::page_heading("Processes", "Current process instances · select to investigate, Shift-click to extend selection");
+        ui::page_heading("Processes", read_only_ ? "Recorded process instances · select to investigate, Shift-click to extend selection" :
+            "Current process instances · select to investigate, Shift-click to extend selection");
         const bool available = snapshot && snapshot->process_snapshot;
         if (available) {
             std::erase_if(selection_, [&](const ProcessIdentity& identity) {
@@ -1265,7 +1298,8 @@ public:
         }
         if (!notice_.empty()) ImGui::TextWrapped("%s", notice_.c_str());
         if (!available) {
-            ui::empty_state("Process readings unavailable", "Check that the TITAN query driver is installed and running. System overview counters remain independent.");
+            ui::empty_state("Process readings unavailable", read_only_ ? "This recording contains no process measurements or lifecycle events in the selected interval." :
+                "Check that the TITAN query driver is installed and running. System overview counters remain independent.");
             confirm_action();
             return show_charts;
         }
@@ -1589,6 +1623,7 @@ private:
     }
 
     std::shared_ptr<const PerformanceSnapshot> shown_snapshot() {
+        if (read_only_ && report_dirty_) prepare_report();
         if (!presentation_paused_ || !presentation_snapshot_) presentation_snapshot_ = snapshot_.load();
         return presentation_snapshot_;
     }
@@ -1836,7 +1871,8 @@ private:
         last_clicked_process_.reset();
         detail_app_ = app;
         process_network_open_ = false;
-        if (app.creation) detail_request_.store(
+        report_dirty_ = true;
+        if (!read_only_ && app.creation) detail_request_.store(
             std::make_shared<WatchRequest>(WatchRequest{WatchTarget{app.identity()}, app.first_observed}));
         else detail_request_.store({});
         selected_thread_.reset();
@@ -1856,7 +1892,7 @@ private:
                 open_details(*context);
                 process_network_open_ = true;
             }
-            if (ImGui::MenuItem("Live packets...", nullptr, false, context->creation != 0))
+            if (ImGui::MenuItem("Live packets...", nullptr, false, !read_only_ && context->creation != 0))
                 packet_target_ = PacketTarget{context->identity(), context->name};
             watch_menu_item(*context);
         }
@@ -1886,6 +1922,7 @@ private:
     }
 
     void execution_menu(const std::vector<App>& targets, const char* group = nullptr) {
+        if (read_only_) { ImGui::TextDisabled("Report Viewer · process controls disabled"); return; }
         if (action_busy_.load()) {
             ImGui::TextDisabled("Processing actions...");
             return;
@@ -1910,6 +1947,7 @@ private:
     }
 
     void queue_action(ActionRequest request) {
+        if (read_only_) return;
         if (request.action == Action::resume) start_action(std::move(request));
         else {
             pending_ = std::move(request);
@@ -1918,6 +1956,7 @@ private:
     }
 
     void start_action(ActionRequest request) {
+        if (read_only_) return;
         if (action_busy_.exchange(true)) return;
         notice_ = "Processing actions...";
         try {
@@ -1936,6 +1975,7 @@ private:
     }
 
     std::string perform_action(const ActionRequest& request) {
+        if (read_only_) return "Process controls are unavailable in Report Viewer.";
         if (request.action == Action::end_elevated) {
             if (request.apps.size() != 1) return "Select one process for an administrator request.";
             const auto& app = request.apps.front();
@@ -2036,6 +2076,7 @@ private:
     }
 
     void publish_watches() {
+        report_dirty_ = true;
         auto selection = std::make_shared<std::vector<WatchRequest>>();
         for (const auto& app : watched_) selection->push_back({app.target, app.start});
         requested_.store(std::move(selection));
@@ -2113,15 +2154,19 @@ private:
             if (ImGui::Button("Back to process details")) { process_network_open_ = false; return; }
             const auto& app = *detail_app_;
             ImGui::SameLine();
+            ImGui::BeginDisabled(read_only_);
             if (ImGui::Button("Live packets...")) packet_target_ = PacketTarget{app.identity(), app.name};
+            ImGui::EndDisabled();
             ImGui::Text("%s  |  PID %lu", app.name.c_str(), static_cast<unsigned long>(app.pid));
             const bool available = snapshot && std::ranges::any_of(snapshot->apps, [&](const App& current) {
                 return current.identity() == app.identity();
             });
-            process_network_.draw(available ? (presentation_paused_ ? presentation_network_ : ui_network_) : nullptr,
-                [&](std::uint32_t, std::int64_t, const std::string&) {
+            NetworkActivity::Inspect inspect;
+            if (!read_only_) inspect = [&](std::uint32_t, std::int64_t, const std::string&) {
                     packet_target_ = PacketTarget{app.identity(), app.name};
-                }, ProcessNetworkScope{app.identity(), app.first_observed});
+                };
+            process_network_.draw(available ? (presentation_paused_ ? presentation_network_ : ui_network_) : nullptr,
+                inspect, ProcessNetworkScope{app.identity(), app.first_observed});
             return;
         }
         const auto& app = *detail_app_;
@@ -2158,7 +2203,9 @@ private:
         ImGui::BeginDisabled(!app.creation);
         if (ImGui::Button("Network")) process_network_open_ = true;
         ImGui::SameLine();
+        ImGui::BeginDisabled(read_only_);
         if (ImGui::Button("Live packets...")) packet_target_ = PacketTarget{app.identity(), app.name};
+        ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::Spacing();
         if (!notice_.empty()) ImGui::TextWrapped("%s", notice_.c_str());
@@ -2193,7 +2240,8 @@ private:
             ImGui::EndTable();
         }
         ImGui::TextDisabled("Read/write use process I/O counters; IOPS use observed ETW records.");
-        ImGui::TextDisabled("Network uses live TCP/UDP events, with driver counters when live capture is unavailable.");
+        ImGui::TextDisabled(read_only_ ? "Measurements and thread details are from the recording. Missing measurements remain unavailable." :
+            "Network uses live TCP/UDP events, with driver counters when live capture is unavailable.");
         if (ui_network_ && (ui_network_->trace.events_lost || ui_network_->trace.buffers_lost ||
                             ui_network_->trace.live_delivery_lost))
             ImGui::TextDisabled("This capture reported loss. Transfer rates may be partial.");
@@ -2255,7 +2303,8 @@ private:
     void draw_threads(const PerformanceSnapshot& snapshot, const App& app) {
         ui::section_heading("Threads");
         ImGui::SameLine();
-        ImGui::TextDisabled("%zu live · CPU share of one logical processor", snapshot.threads.size());
+        ImGui::TextDisabled(read_only_ ? "%zu recorded threads · unavailable counters remain gaps" :
+            "%zu live · CPU share of one logical processor", snapshot.threads.size());
         if (snapshot.thread_error && snapshot.thread_error != ERROR_NOT_FOUND) {
             ImGui::TextWrapped("%s", utf8(windows_error(snapshot.thread_error)).c_str());
         }
@@ -2309,9 +2358,9 @@ private:
                 if (ImGui::BeginPopupContextItem("##thread-actions", ImGuiPopupFlags_MouseButtonRight)) {
                     const bool busy = action_busy_.load();
                     if (ImGui::MenuItem("Suspend thread...", nullptr, false,
-                        !busy && actionable(app) && identity.creation_time && !held))
+                        !read_only_ && !busy && actionable(app) && identity.creation_time && !held))
                         queue_action({Action::suspend, {}, identity});
-                    if (ImGui::MenuItem("Resume thread", nullptr, false, held))
+                    if (ImGui::MenuItem("Resume thread", nullptr, false, !read_only_ && held))
                         queue_action({Action::resume, {}, identity});
                     ImGui::EndPopup();
                 }
@@ -2488,6 +2537,107 @@ private:
         snapshot.detail = history;
     }
 
+    static void record_snapshot(const PerformanceSnapshot& snapshot, const std::shared_ptr<RecordingChannel>& channel) {
+        if (!channel || channel->closed || snapshot.samples.empty()) return;
+        LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+        const auto& latest = snapshot.samples.back();
+        ReportSample sample; sample.ram_total = latest.ram_total; sample.cores = snapshot.cores;
+        for (unsigned i = 0; i < 4; ++i) sample.metrics[i] = {latest.metrics[i].primary, latest.metrics[i].secondary};
+        std::vector<Event> events;
+        events.push_back(report_system_event(sample, now.QuadPart, channel->categories));
+        for (const auto& app : snapshot.apps) {
+            ReportProcess process;
+            process.pid = app.pid; process.parent = app.parent_pid; process.creation = app.creation;
+            process.first_observed = app.first_observed; process.threads = app.threads;
+            process.name = app.name; process.path = utf8(app.path); process.role = app.role ? app.role : "";
+            ReportPoint point{0., app.cpu, app.memory, app.io, app.rx, app.tx, app.disk_read, app.disk_write};
+            if (snapshot.detail.target.identity == app.identity() && !snapshot.detail.points.empty()) {
+                point.read_iops = snapshot.detail.points.back().read_iops;
+                point.write_iops = snapshot.detail.points.back().write_iops;
+            }
+            events.push_back(report_process_event(process, point, now.QuadPart, channel->categories));
+        }
+        if (channel->categories & 3u) for (const auto& thread : snapshot.threads) {
+            events.push_back(report_thread_event(snapshot.detail.target.identity.pid,
+                {thread.tid, thread.creation, thread.kernel, thread.user, thread.cycles, thread.base_priority,
+                 thread.cpu, thread.name, thread.cycles_known}, now.QuadPart));
+        }
+        channel->push(std::move(events));
+    }
+
+    void prepare_report() {
+        auto result = std::make_shared<PerformanceSnapshot>();
+        const auto path = [](const std::string& value) {
+            try { return std::filesystem::path(std::u8string(value.begin(), value.end())).wstring(); }
+            catch (...) { return std::wstring{}; }
+        };
+        const auto convert = [](const ReportPoint& point) {
+            return ProcessPoint{point.seconds, point.cpu, point.memory, point.io, point.rx, point.tx,
+                point.disk_read, point.disk_write, point.read_iops, point.write_iops};
+        };
+        if (report_) {
+            for (const auto& sample : report_->samples) {
+                Sample point; point.seconds = sample.seconds; point.ram_total = sample.ram_total;
+                for (unsigned i = 0; i < 4; ++i) point.metrics[i] = {sample.metrics[i][0], sample.metrics[i][1]};
+                result->samples.push_back(point); result->cores = sample.cores;
+            }
+            for (const auto& process : report_->processes) {
+                DriverProcess entry;
+                entry.pid = process.pid; entry.parent_pid = process.parent; entry.creation = process.creation;
+                entry.thread_count = process.threads ? process.threads : static_cast<unsigned>(process.thread_details.size());
+                entry.name = path(process.name); entry.path = path(process.path);
+                App app(entry); app.first_observed = process.first_observed;
+                if (!process.role.empty()) app.role = report_roles_.try_emplace(process.role, process.role).first->second.c_str();
+                if (!process.points.empty()) {
+                    const auto& point = process.points.back();
+                    app.cpu = point.cpu; app.memory = point.memory; app.io = point.io;
+                    app.rx = point.rx; app.tx = point.tx; app.disk_read = point.disk_read; app.disk_write = point.disk_write;
+                }
+                result->apps.push_back(std::move(app));
+            }
+            identify_process_groups(result->apps);
+            result->process_snapshot = !result->apps.empty();
+            const auto history = [&](WatchTarget target) {
+                ProcessHistory history; history.target = target;
+                std::map<double, ProcessPoint> combined;
+                for (std::size_t i = 0; i < result->apps.size(); ++i) {
+                    const auto& app = result->apps[i];
+                    if (app.identity() != target.identity && (!target.group || app.group_root != target.identity)) continue;
+                    history.visible = true;
+                    for (const auto& point : report_->processes[i].points) {
+                        if (!target.group) { history.points.push_back(convert(point)); continue; }
+                        auto [it, created] = combined.try_emplace(point.seconds, ProcessPoint{point.seconds, missing, missing});
+                        auto& total = it->second;
+                        const auto row = convert(point);
+                        for (const auto member : {&ProcessPoint::cpu, &ProcessPoint::memory, &ProcessPoint::io,
+                            &ProcessPoint::rx, &ProcessPoint::tx, &ProcessPoint::disk_read, &ProcessPoint::disk_write,
+                            &ProcessPoint::read_iops, &ProcessPoint::write_iops}) add_reading(total.*member, row.*member);
+                    }
+                }
+                if (target.group) for (const auto& [time, point] : combined) history.points.push_back(point);
+                while (history.points.size() > history_limit) history.points.pop_front();
+                return history;
+            };
+            for (const auto& watch : watched_) result->watched.push_back(history(watch.target));
+            if (detail_app_) {
+                result->detail = history({detail_app_->identity()});
+                const auto found = std::ranges::find_if(report_->processes, [&](const ReportProcess& app) {
+                    return app.pid == detail_app_->pid && app.creation == detail_app_->creation;
+                });
+                if (found != report_->processes.end()) for (const auto& [id, thread] : found->thread_details)
+                    result->threads.push_back({thread.tid, thread.creation, thread.kernel, thread.user, thread.cycles,
+                        thread.priority, thread.name, thread.cpu, thread.cycles_known});
+            }
+        }
+        if (result->samples.empty()) {
+            Sample empty; empty.seconds = ui_network_ ? ui_network_->last : 0.;
+            result->samples.push_back(empty);
+            result->cores = ui_network_ ? ui_network_->trace.logical_processors : 0;
+        }
+        snapshot_.store(std::move(result));
+        report_dirty_ = false;
+    }
+
     void run(std::stop_token stop) noexcept {
         try {
             SystemCounters counters;
@@ -2521,6 +2671,7 @@ private:
                 }
                 sample_watches(*result, histories, source.get());
                 sample_detail(*result, detail, threads, interval, source.get());
+                record_snapshot(*result, recording_channel_.load());
                 snapshot_.store(std::move(result));
                 wait.wait_until(lock, stop, now + std::chrono::seconds(1), [] { return false; });
             }
@@ -2530,6 +2681,11 @@ private:
     }
 
     std::atomic<std::shared_ptr<const PerformanceSnapshot>> snapshot_;
+    std::atomic<std::shared_ptr<RecordingChannel>> recording_channel_;
+    std::shared_ptr<const ReportData> report_;
+    std::map<std::string, std::string> report_roles_;
+    std::atomic_bool read_only_{};
+    bool report_dirty_{true};
     std::atomic<std::shared_ptr<const std::vector<WatchRequest>>> requested_;
     std::atomic<std::shared_ptr<const WatchRequest>> detail_request_;
     std::atomic<std::shared_ptr<const Snapshot>> network_source_;
@@ -2580,7 +2736,7 @@ private:
     std::jthread worker_;
 };
 
-Performance::Performance() : impl_(std::make_unique<Impl>()) {}
+Performance::Performance(bool report_viewer) : impl_(std::make_unique<Impl>(report_viewer)) {}
 Performance::~Performance() = default;
 void Performance::set_device(ID3D11Device* device) { impl_->set_device(device); }
 void Performance::inspect(std::uint32_t pid, bool live_packets) { impl_->inspect(pid, live_packets); }
@@ -2599,8 +2755,13 @@ void Performance::set_filter(std::string filter) { impl_->set_filter(std::move(f
 void Performance::pause_presentation(bool paused) { impl_->pause_presentation(paused); }
 bool Performance::presentation_paused() const { return impl_->presentation_paused(); }
 void Performance::set_network_source(std::shared_ptr<const Snapshot> source) { impl_->set_network_source(std::move(source)); }
+void Performance::set_report_source(std::shared_ptr<const ReportData> source, bool view_only) {
+    impl_->set_report_source(std::move(source), view_only);
+}
+void Performance::set_recording_channel(std::shared_ptr<RecordingChannel> channel) { impl_->set_recording_channel(std::move(channel)); }
 void Performance::request_watch(std::uint32_t pid) { impl_->request_watch(pid); }
 bool Performance::ready() const { return impl_->ready(); }
+bool Performance::report_view_only() const { return impl_->report_view_only(); }
 std::size_t Performance::ready_watches() const { return impl_->ready_watches(); }
 bool Performance::watched_transfers_ready() const { return impl_->watched_transfers_ready(); }
 std::optional<std::pair<double, double>> Performance::network_adapter_mbps() const {

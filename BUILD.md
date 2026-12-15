@@ -35,6 +35,81 @@ Driver deployment and live validation still need a separate test Windows VM as d
 
 ## User mode
 
+**Report Viewer** is the view-only companion application, `bin\TitanReportViewer.exe`.
+Launch it directly, choose **Report Viewer...** from the dashboard command palette, or use
+**Open recording**. It uses the same Overview, Processes, Network, timeline, driver and
+diagnostic renderers, including sorting, filtering, process details, watch charts, themes,
+density and keyboard navigation. New installations include a **TITAN Report Viewer** shortcut.
+
+```powershell
+& .\build-dashboard\bin\TitanReportViewer.exe --open "C:\Reports\capture.titan"
+```
+
+All report readings come from the selected file. The standalone viewer starts no live
+performance sampler, service subscription or capture. Process termination, suspension,
+driver controls and live packet capture are disabled, including their command-line entry
+points. Opening reports uses read-only archive access and keeps the recording unchanged.
+Appearance and layout preferences are stored separately from the monitoring application's.
+
+Use **Recorded time** to inspect the dashboard at an earlier point in the capture; choose
+**Show entire report** to return to the complete event timeline and latest recorded measurements.
+Charts show the same recent history as the main app for the selected time. **Previous events**
+and **Next events** on the timeline page make every event accessible in bounded pages, including
+events outside the original dashboard's retained table. Filters apply to the current page.
+Network tables use the same transport-rate window as the live application, evaluated at the
+recorded time. For embedded packet ETLs, select a segment and choose **View recorded packets**;
+the viewer extracts a temporary copy, converts it with Windows Packet Monitor, and opens the
+existing packet inspector. **Export packet logs** preserves access to the full packet logs.
+
+New captures save the dashboard's selected system and process measurements alongside ETW
+events, including process identities, names/paths, resource histories and thread details
+that were inspected during capture. Older reports still open: CPU polling records and
+process/thread lifecycle events are reconstructed where present. Measurements that were
+not recorded remain unavailable; the viewer never substitutes readings from its own machine.
+
+**Start capture** opens a category picker for system-wide CPU usage and samples, scheduling,
+disk I/O, files, network transfers, registry operations, memory events, interrupts/DPCs,
+driver I/O/callbacks, pool allocations, CPU stacks and full packet bytes. **Select everything**
+enables every option. Process, thread and image events remain enabled for attribution.
+Recording runs directly through ETW, so starting a recording does not depend on the service
+feed being connected. The normal live dashboard can still subscribe to TitanService.
+
+System-wide recording requires administrator access. From a standard dashboard, starting a
+recording requests UAC and opens an administrator capture window with the selected categories
+and destination. Use **Stop capture and save** in that window. The original dashboard can open
+the result once it appears. CPU usage is sampled every second for the system and processes
+whose timing information Windows permits TITAN to query; values are stored as percentage
+multiplied by 1000, with process creation times to distinguish reused PIDs. ETW samples remain
+available for execution attribution. The monitor driver and TitanService are required for
+TITAN-specific callback notifications; supported Windows driver events are collected directly.
+
+Recordings default to the Windows Documents known folder under **TitanMonitorRecords**
+(including redirected/OneDrive Documents folders). Change it in **Settings → Capture recordings**.
+Events are streamed into a compressed archive throughout capture. Stop commits and renames
+the temporary `*.titan.partial` file to `Titan-<date>-<time>-<milliseconds>-<pid>.titan` without
+overwriting an existing recording. Recording is sequential, with no automatic history eviction;
+high-volume options can consume substantial disk space. On an error, committed events remain
+in the incomplete file, which can be opened through **Open recording**. The event table still
+retains a bounded display window; the saved archive contains the full delivered event stream.
+
+**Full network packet bytes** uses Windows Packet Monitor (`pktmon.exe`) across all packet
+processing components, with full packet length and sequential 256 MiB ETL segments. Multiple
+components can observe the same packet. Existing Packet Monitor filters apply; TITAN does not
+change them. Another Packet Monitor session must be stopped before starting this option.
+Stop embeds the packet ETLs into the `.titan` archive as compressed attachments, then removes
+the staging files. Open the recording and choose **Export packet logs...** to extract them
+without overwriting existing files. For the packet inspector, convert an exported log with
+`pktmon etl2pcap packets1.etl --out packets.pcapng`, then choose **Open packet capture**.
+The recorded ETLs contain Packet Monitor's counters and loss diagnostics. If capture or
+embedding fails, raw ETLs remain beside the recording in its `.titan.packets` folder.
+[Packet Monitor capture options](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/pktmon-start).
+
+Capture covers events exposed by Windows and enabled providers, rather than every application's
+private logs or every driver operation. Packet availability depends on the network stack;
+encrypted traffic stays encrypted. ETW buffers can drop events under load, and the archive
+retains trace loss counters. The dashboard reports collection and storage errors instead of
+reporting an incomplete capture as saved.
+
 The supported build configuration targets x64 Windows 10 and 11. Use a recent C++23 compiler, CMake 3.25 or newer and either Visual Studio 2022 or Ninja. The default build downloads hash-pinned sources for Dear ImGui, ImPlot and Zstandard. System SQLite is loaded from `System32`.
 
 The staged distribution includes the dashboard, capture tools and offline fixture under `bin` and `Documentation/Samples`.

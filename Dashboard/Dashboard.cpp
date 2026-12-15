@@ -36,6 +36,7 @@
 #include <set>
 #include <string_view>
 #include <utility>
+#include <stdexcept>
 
 namespace titan::dashboard {
 namespace {
@@ -66,12 +67,13 @@ struct Points {
 };
 
 struct View {
-    View(std::uint32_t key, std::string label, TraceOptions options, std::wstring archive)
+    View(std::uint32_t key, std::string label, TraceOptions options, std::wstring archive, RecordingOptions capture = {})
         : key(key), label(std::move(label)), offline(!options.input.empty() || !archive.empty()),
           network_source(!offline && options.system && options.mode != TraceOptions::Mode::lightweight &&
               (options.mode != TraceOptions::Mode::custom || options.custom.network)),
-          recording(utf8(options.recording)), local_driver_trace(!offline && !options.service_feed),
-          session(std::move(options), std::move(archive)) {
+          recording(utf8(capture.path.empty() ? options.recording : capture.path)),
+          archive_path(archive), local_driver_trace(!offline && !options.service_feed),
+          session(std::move(options), std::move(archive), std::move(capture)) {
         tracks.fill(true);
     }
 
@@ -140,6 +142,7 @@ struct View {
     bool offline;
     bool network_source;
     std::string recording;
+    std::wstring archive_path;
     bool local_driver_trace{};
     Session session;
     std::shared_ptr<const Snapshot> data;
@@ -167,6 +170,8 @@ struct View {
     bool by_thread{};
     bool show_execution{true};
     int first_lane{};
+    double report_start{}, report_end{}, report_cursor{}, report_through{INFINITY};
+    bool report_ready{};
 };
 
 std::string id_text(std::uint32_t id) {
@@ -322,8 +327,21 @@ void dock(ImGuiID space, ImVec2 size) {
 
 class Dashboard {
 public:
-    Dashboard() { page_ = workspace_.saved_page(); dark_ = workspace_.dark(); }
+    explicit Dashboard(bool report_viewer = false) : workspace_(report_viewer), performance_(report_viewer), report_viewer_(report_viewer) {
+        page_ = report_viewer ? 0 : workspace_.saved_page(); dark_ = workspace_.dark();
+    }
+    ~Dashboard() {
+        if (packet_report_request_.valid()) packet_report_request_.wait();
+        packets_.close();
+        for (const auto& directory : packet_report_directories_) {
+            std::error_code error;
+            std::filesystem::remove(directory / L"packets.etl", error);
+            std::filesystem::remove(directory / L"packets.pcapng", error);
+            std::filesystem::remove(directory, error);
+        }
+    }
     void start_live() {
+        if (report_viewer_) return;
         for (const auto& view : views_) {
             if (!view->offline && !view->session.snapshot()->finished) {
                 active_ = view->key;
@@ -338,6 +356,31 @@ public:
         add("Live system capture", std::move(options));
     }
 
+    void request_capture() {
+        if (view_only()) return;
+        for (const auto& view : views_) {
+            if (!view->offline && !view->recording.empty() && !view->session.snapshot()->finished) {
+                active_ = activate_ = view->key;
+                page_ = 3;
+                return;
+            }
+        }
+        capture_requested_ = true;
+    }
+
+    void begin_recording(std::wstring path, unsigned mask) {
+        if (report_viewer_) return;
+        page_ = 3;
+        const auto selection = CaptureSelection::from_mask(mask);
+        if ((mask & ~CaptureSelection::all) || !selection.valid()) {
+            message_ = "Select at least one capture category.";
+            return;
+        }
+        if (!is_administrator()) { message_ = "System-wide recording requires administrator access."; return; }
+        if (!has_space()) return;
+        add("System recording", selection.trace_options(), {}, {std::move(path), selection.packets, mask});
+    }
+
     bool replay_succeeded() const {
         return std::ranges::all_of(views_, [](const auto& view) {
             const auto data = view->session.snapshot();
@@ -348,6 +391,7 @@ public:
     void show_activity() { page_ = 1; }
     void inspect_process(std::uint32_t pid) { show_activity(); performance_.inspect(pid); }
     void inspect_live_packets(std::uint32_t pid, int seconds) {
+        if (view_only()) return;
         show_activity();
         performance_.inspect(pid, true);
         initial_packet_seconds_ = seconds;
@@ -401,6 +445,10 @@ public:
     }
     void watch(std::uint32_t pid) { performance_.request_watch(pid); }
     bool performance_ready() const { return performance_.ready(); }
+    bool report_viewer_ready() const {
+        return report_viewer_ && performance_.report_view_only() && replay_succeeded() &&
+            std::ranges::all_of(views_, [](const auto& view) { return view->offline && view->session.snapshot()->report != nullptr; });
+    }
     std::size_t ready_watches() const { return performance_.ready_watches(); }
 
     void open(std::wstring path) {
@@ -409,27 +457,51 @@ public:
         }
         auto label = utf8(std::filesystem::path(path).filename().wstring());
         TraceOptions options;
-        if (_wcsicmp(std::filesystem::path(path).extension().c_str(), L".titan") == 0) {
+        if (_wcsicmp(std::filesystem::path(path).extension().c_str(), L".titan") == 0 || path.ends_with(L".titan.partial")) {
             add(std::move(label), std::move(options), std::move(path));
         } else {
             options.input = std::move(path);
             add(std::move(label), std::move(options));
         }
-        page_ = 3;
+        page_ = report_viewer_ ? 0 : 3;
+    }
+
+    bool view_only() const { const auto* view = active_view(); return report_viewer_ || (view && view->offline); }
+
+    void choose_report(HWND owner) {
+        if (const auto file = choose_file(owner, FileDialog::open_trace)) {
+            if (report_viewer_) open(*file);
+            else if (const auto status = launch_report_viewer(owner, *file); status != ERROR_SUCCESS)
+                message_ = utf8(windows_error(status));
+        }
     }
 
     void draw(HWND owner, ID3D11Device* device) {
         performance_.set_device(device);
+        if (packet_report_request_.valid() && packet_report_request_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try { open_packet_file(packet_report_request_.get()); }
+            catch (const std::exception& error) { message_ = error.what(); }
+        }
         if (workspace_.theme_changed()) { dark_ = workspace_.dark(); theme_changed_ = true; }
         if (theme_changed_) {
             set_theme(owner, dark_);
             theme_changed_ = false;
         }
-        const auto live = network_snapshot();
+        const auto* active_report = active_view();
+        const bool reading_report = view_only();
+        const auto live = reading_report && active_report ? active_report->session.snapshot() : network_snapshot();
+        performance_.set_report_source(reading_report && live ? live->report : nullptr, reading_report);
         performance_.set_network_source(live);
+        std::shared_ptr<RecordingChannel> channel;
+        if (!reading_report) for (const auto& view : views_) {
+            const auto candidate = view->session.recording_channel();
+            if (candidate && !candidate->closed) { channel = candidate; break; }
+        }
+        performance_.set_recording_channel(std::move(channel));
         WorkspaceActions actions;
-        actions.open_trace = [&] { if (const auto file = choose_file(owner, FileDialog::open_trace)) open(*file); };
-        actions.connect = [&] { start_live(); };
+        actions.open_trace = [&] { choose_report(owner); };
+        if (!reading_report) actions.connect = [&] { request_capture(); };
+        actions.report_viewer = [&] { choose_report(owner); };
         actions.search = [&](const std::string& query) {
             std::uint32_t pid{};
             const auto parsed = std::from_chars(query.data(), query.data() + query.size(), pid);
@@ -439,6 +511,9 @@ public:
         actions.metric = [&](int metric) { performance_.show_metric(metric); };
         const auto previous_page = page_;
         workspace_.begin(owner, page_, workspace_status(), actions);
+        if (!reading_report) capture_dialog(owner);
+        if (reading_report) report_controls(owner);
+        recording_banner(owner);
         if (page_ != previous_page && packet_panel_) { packets_.close(); packet_panel_ = false; }
         if (packet_panel_) {
             packet_panel_ = packets_.draw(owner);
@@ -449,45 +524,45 @@ public:
             if (page_ == 0) {
                 const bool capturing = live && !live->finished && !live->status;
                 OverviewActions overview_actions;
-                overview_actions.start_capture = [&] { start_live(); };
-                overview_actions.open_recording = [&] {
-                    if (const auto file = choose_file(owner, FileDialog::open_trace)) open(*file);
-                };
-                performance_.draw_overview(capturing ? std::span<const DiskRate>(live->disks) : std::span<const DiskRate>{},
+                if (!reading_report) overview_actions.start_capture = [&] { request_capture(); };
+                overview_actions.open_recording = [&] { choose_report(owner); };
+                performance_.draw_overview((capturing || reading_report) && live ? std::span<const DiskRate>(live->disks) : std::span<const DiskRate>{},
                     live && (live->trace.events_lost || live->trace.buffers_lost), capturing, overview_actions);
             }
             else if (page_ == 1) {
                 if (performance_.draw_activity()) page_ = 0;
             } else if (page_ == 2) {
-                const bool can_start = !live || live->finished;
+                const bool can_start = !reading_report && (!live || live->finished);
                 const bool heading_pressed = ui::page_heading("Network",
                     "Observed TCP/UDP transfers · aggregate view with per-application endpoints",
                     can_start ? "Start live capture" : nullptr,
                     "Open a live Balanced capture to observe TCP/UDP transfers");
-                if (heading_pressed) start_live();
+                if (heading_pressed) request_capture();
                 if (ImGui::Button("Open packet capture...")) {
                     if (auto file = choose_file(owner, FileDialog::open_packet)) open_packet_file(*file);
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect a previously saved pcap/pcapng file.");
                 if (!packet_notice_.empty()) ImGui::TextWrapped("%s", packet_notice_.c_str());
                 std::optional<AdapterRate> adapter;
-                if (const auto measured = performance_.network_adapter_mbps())
+                if (!reading_report) if (const auto measured = performance_.network_adapter_mbps())
                     adapter = AdapterRate{measured->first, measured->second};
-                network_.draw(live, [&](std::uint32_t pid, std::int64_t generation, const std::string& label) {
+                NetworkActivity::Inspect inspect;
+                if (!reading_report) inspect = [&](std::uint32_t pid, std::int64_t generation, const std::string& label) {
                     open_network_packets(*live, pid, generation, label);
-                }, {}, false, adapter, [&](std::uint32_t pid) { return performance_.process_name(pid); });
+                };
+                network_.draw(live, inspect, {}, false, adapter, [&](std::uint32_t pid) { return performance_.process_name(pid); });
             } else if (page_ == 4) {
                 auto drivers = live;
                 const auto* active = active_view();
-                const bool offline = active && active->offline;
+                const bool offline = reading_report;
                 if (offline || (active && active->local_driver_trace)) drivers = active->session.snapshot();
                 draw_drivers(owner, drivers, offline);
             } else if (page_ == 5) {
                 draw_diagnostics();
             } else {
-                workspace_.settings(owner);
+                workspace_.settings(owner, reading_report);
             }
-            if (page_ <= 1) if (auto target = performance_.take_packet_target()) {
+            if (!reading_report && page_ <= 1) if (auto target = performance_.take_packet_target()) {
                 packets_.open(std::move(*target), std::exchange(initial_packet_seconds_, 0));
                 packet_panel_ = true;
             }
@@ -497,10 +572,10 @@ public:
         auto* trace_view = active_view();
         const auto trace_snapshot = trace_view ? trace_view->session.snapshot() : std::shared_ptr<const Snapshot>{};
         const bool trace_running = trace_snapshot && !trace_snapshot->finished;
-        if (ui::page_heading("Live timeline",
+        if (ui::page_heading(reading_report ? "Recorded timeline" : "Live timeline",
                 "Trace sessions, event density and bounded-capture provenance", "Open recording...",
                 "Open an ETL or .titan recording in a new investigation session")) {
-            if (const auto file = choose_file(owner, FileDialog::open_trace)) open(*file);
+            choose_report(owner);
         }
         if (ImGui::Button(trace_details_ ? "Trace overview" : "Detailed trace"))
             trace_details_ = !trace_details_;
@@ -514,15 +589,15 @@ public:
         if (!trace_details_) {
             if (!trace_view) {
                 ui::empty_state("No trace session", "Open a recording or start a live capture to populate the timeline.");
-                if (ImGui::Button("Start live capture")) start_live();
+                if (!reading_report && ImGui::Button("Start capture...")) request_capture();
             } else {
                 const auto& snapshot = trace_snapshot;
                 if (trace_running && ImGui::Button(trace_view->offline ? "Cancel import" : "Stop capture")) {
                     trace_view->stop_requested = true;
                     trace_view->session.stop();
                 }
-                if (snapshot->finished) {
-                    if (ImGui::Button("Start live capture")) start_live();
+                if (snapshot->finished && !reading_report) {
+                    if (ImGui::Button("Start capture...")) request_capture();
                 }
                 ImGui::SameLine();
                 ImGui::Text("%llu events", static_cast<unsigned long long>(snapshot->total));
@@ -530,7 +605,8 @@ public:
                 auto& recent = trace_view->offline ? recent_recording_ : recent_live_;
                 ImGui::Checkbox("Latest minute", &recent);
                 if (snapshot->status != ERROR_SUCCESS && snapshot->status != ERROR_CANCELLED)
-                    ImGui::TextWrapped("Capture failed. %s", utf8(windows_error(snapshot->status)).c_str());
+                    ImGui::TextWrapped("Capture failed. %s", snapshot->error.empty() ?
+                        utf8(windows_error(snapshot->status)).c_str() : snapshot->error.c_str());
                 else draw_trace_overview(*snapshot, recent);
             }
             workspace_.end();
@@ -552,13 +628,201 @@ public:
     }
 
 private:
+    void report_controls(HWND owner) {
+        ui::badge("Report Viewer", ui::Tone::info);
+        ImGui::SameLine(); ImGui::TextDisabled("View only");
+        ImGui::SameLine();
+        if (ImGui::Button("Open report...")) choose_report(owner);
+        auto* view = active_view();
+        if (!view) {
+            ImGui::TextWrapped("Open a .titan recording to browse its Overview, Processes, Network, timeline, drivers and diagnostics.");
+            return;
+        }
+        const auto snapshot = view->session.snapshot();
+        ImGui::SameLine(); ImGui::TextDisabled("%s", view->label.c_str());
+        if (!view->report_ready && snapshot->finished) {
+            view->report_start = snapshot->first; view->report_end = snapshot->last;
+            view->report_cursor = snapshot->last; view->report_ready = true;
+        }
+        const auto reload = [&](double through, std::uint64_t offset = 0) {
+            view->report_through = through; view->frozen = false; view->selected.reset();
+            view->range.reset(); view->fit = true; view->session.seek(through, offset);
+        };
+        if (!snapshot->finished) { ImGui::TextDisabled("Reading recorded data..."); return; }
+        if (snapshot->status != ERROR_SUCCESS && snapshot->status != ERROR_CANCELLED)
+            ImGui::TextWrapped("Cannot read report: %s", snapshot->error.empty() ? utf8(windows_error(snapshot->status)).c_str() : snapshot->error.c_str());
+        ImGui::BeginDisabled(view->report_end <= view->report_start || !snapshot->total);
+        ImGui::SetNextItemWidth(280 * ui::scale());
+        ImGui::SliderScalar("Recorded time", ImGuiDataType_Double, &view->report_cursor,
+            &view->report_start, &view->report_end, "%.3f s");
+        if (ImGui::IsItemDeactivatedAfterEdit()) reload(view->report_cursor);
+        ImGui::SameLine();
+        if (ImGui::Button("Show entire report")) { view->report_cursor = view->report_end; reload(INFINITY); }
+        ImGui::EndDisabled();
+        if (page_ == 3 && snapshot->paged) {
+            ImGui::BeginDisabled(snapshot->row_offset == 0);
+            if (ImGui::SmallButton("Previous events")) reload(view->report_through,
+                snapshot->row_offset > retained_events ? snapshot->row_offset - retained_events : 0);
+            ImGui::EndDisabled(); ImGui::SameLine();
+            ImGui::BeginDisabled(snapshot->row_offset + snapshot->rows.size() >= snapshot->total);
+            if (ImGui::SmallButton("Next events")) reload(view->report_through, snapshot->row_offset + retained_events);
+            ImGui::EndDisabled(); ImGui::SameLine();
+            ImGui::TextDisabled("Events %llu–%llu of %llu", static_cast<unsigned long long>(snapshot->rows.empty() ? 0 : snapshot->row_offset + 1),
+                static_cast<unsigned long long>(snapshot->row_offset + snapshot->rows.size()), static_cast<unsigned long long>(snapshot->total));
+        }
+        if (snapshot->report && !snapshot->report->dashboard_samples)
+            ImGui::TextDisabled("This older report has no dashboard snapshots. Unrecorded measurements remain unavailable.");
+        ImGui::Separator();
+    }
+
+    void capture_dialog(HWND owner) {
+        if (std::exchange(capture_requested_, false)) {
+            capture_error_.clear();
+            ImGui::OpenPopup("Start capture");
+        }
+        ImGui::SetNextWindowSize({620 * ui::scale(), 0}, ImGuiCond_Appearing);
+        if (!ImGui::BeginPopupModal("Start capture", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+        ImGui::TextWrapped("Choose what to record across all applications. Process, thread and loaded-image events are always included for attribution.");
+        if (ImGui::Button("Select everything")) capture_selection_ = CaptureSelection::from_mask(CaptureSelection::all);
+        ImGui::SameLine();
+        if (ImGui::Button("Clear selection")) capture_selection_ = CaptureSelection::from_mask(0);
+        if (ImGui::BeginTable("##capture-categories", 2)) {
+            const auto option = [](const char* text, bool& value) {
+                ImGui::TableNextColumn(); ImGui::Checkbox(text, &value);
+            };
+            option("CPU usage and samples", capture_selection_.cpu);
+            option("Thread scheduling", capture_selection_.scheduler);
+            option("Disk I/O", capture_selection_.disk);
+            option("File operations", capture_selection_.files);
+            option("Network transfers and endpoints", capture_selection_.network);
+            option("Registry operations", capture_selection_.registry);
+            option("Memory and page faults", capture_selection_.memory);
+            option("Interrupts and DPCs", capture_selection_.interrupts);
+            option("Driver I/O and callbacks", capture_selection_.drivers);
+            option("Pool allocations", capture_selection_.pools);
+            ImGui::BeginDisabled(!capture_selection_.cpu);
+            option("CPU call stacks", capture_selection_.stacks);
+            ImGui::EndDisabled();
+            option("Full network packet bytes", capture_selection_.packets);
+            ImGui::EndTable();
+        }
+        ImGui::TextWrapped("Save to: %s", utf8(workspace_.recordings_folder()).c_str());
+        ImGui::TextDisabled("Change this folder in Settings. Stop capture finalizes the .titan file.");
+        ImGui::TextWrapped("Windows requests administrator access for system-wide recording. Driver callbacks require TitanService and the monitor driver; available ETW driver events are collected directly.");
+        ImGui::TextWrapped("Only events exposed by Windows and enabled providers can be captured. High-volume options increase disk use and may lose events; loss counters are saved.");
+        if (capture_selection_.packets) ImGui::TextWrapped("Packet bytes use Windows Packet Monitor across all components, including repeated observations of a packet. Existing Packet Monitor filters apply. Packet logs are embedded at Stop and can be exported from the recording. Packet Monitor must be available and idle. Encryption remains encrypted.");
+        if (!capture_error_.empty()) ImGui::TextWrapped("%s", capture_error_.c_str());
+        ImGui::BeginDisabled(!capture_selection_.valid() || workspace_.recordings_folder().empty());
+        if (ImGui::Button(is_administrator() ? "Start capture" : "Start capture as administrator")) {
+            try {
+                SYSTEMTIME now{}; GetLocalTime(&now);
+                wchar_t name[128]{};
+                swprintf_s(name, L"Titan-%04u%02u%02u-%02u%02u%02u-%03u-%lu.titan", now.wYear,
+                    now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, GetCurrentProcessId());
+                const auto path = (std::filesystem::path(workspace_.recordings_folder()) / name).wstring();
+                if (is_administrator()) begin_recording(path, capture_selection_.mask());
+                else {
+                    const auto status = launch_elevated_capture(owner, path, capture_selection_.mask());
+                    if (status != ERROR_SUCCESS) throw std::runtime_error(utf8(windows_error(status)));
+                    elevated_recording_ = path;
+                    message_ = "Recording controls are in the administrator capture window.";
+                }
+                ImGui::CloseCurrentPopup();
+            } catch (const std::exception& error) { capture_error_ = error.what(); }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    void recording_banner(HWND owner) {
+        if (!elevated_recording_.empty()) {
+            std::error_code error;
+            if (std::filesystem::exists(elevated_recording_, error)) {
+                ImGui::TextWrapped("Recording saved: %s", utf8(elevated_recording_).c_str());
+                if (ImGui::Button("Open saved capture")) {
+                    const auto status = launch_report_viewer(owner, elevated_recording_);
+                    if (status != ERROR_SUCCESS) message_ = utf8(windows_error(status));
+                }
+            } else ImGui::TextWrapped("Capture opened in the administrator window. Stop and save it there.");
+        }
+        auto* view = active_view();
+        if (!view) return;
+        const auto data = view->session.snapshot();
+        if (view->recording.empty() && data->attachments.empty()) return;
+        if (!view->offline && !view->recording.empty()) {
+            ImGui::TextWrapped("%s: %s", data->recording_saved ? "Saved recording" :
+                data->finished ? "Capture ended" : view->stop_requested ? "Stopping and saving" : "Recording",
+                view->recording.c_str());
+            if (!data->finished) {
+                ImGui::BeginDisabled(view->stop_requested);
+                if (ImGui::Button("Stop capture and save")) { view->stop_requested = true; view->session.stop(); }
+                ImGui::EndDisabled();
+            } else if (!data->recording_saved) {
+                ImGui::TextWrapped("%s", data->error.empty() ? utf8(windows_error(data->status)).c_str() : data->error.c_str());
+                if (!data->recording_path.empty())
+                    ImGui::TextWrapped("Incomplete recording retained at %s", utf8(data->recording_path).c_str());
+            }
+        }
+        if (data->finished && !data->attachments.empty()) {
+            ImGui::Text("Embedded packet logs: %zu", data->attachments.size());
+            if (packet_report_selection_ >= data->attachments.size()) packet_report_selection_ = 0;
+            ImGui::SetNextItemWidth(220 * ui::scale());
+            if (ImGui::BeginCombo("Packet segment", data->attachments[packet_report_selection_].c_str())) {
+                for (std::size_t i = 0; i < data->attachments.size(); ++i)
+                    if (ImGui::Selectable(data->attachments[i].c_str(), i == packet_report_selection_)) packet_report_selection_ = i;
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(packet_report_request_.valid());
+            if (ImGui::Button("View recorded packets")) {
+                try {
+                    const auto archive = view->offline ? view->archive_path : data->recording_path;
+                    const auto attachment = data->attachments[packet_report_selection_];
+                    GUID id{};
+                    if (FAILED(CoCreateGuid(&id))) throw std::runtime_error("Cannot create packet preview workspace");
+                    const auto identifier = guid_text(id);
+                    const auto directory = std::filesystem::temp_directory_path() / (L"TitanReportPackets-" +
+                        std::filesystem::path(std::u8string(identifier.begin(), identifier.end())).wstring());
+                    if (!std::filesystem::create_directory(directory)) throw std::runtime_error("Packet preview workspace already exists");
+                    packet_report_directories_.push_back(directory);
+                    packet_report_request_ = std::async(std::launch::async, [archive, attachment, directory] {
+                        const auto etl = directory / L"packets.etl";
+                        const auto output = directory / L"packets.pcapng";
+                        extract_archive_attachment(archive, attachment, etl.wstring());
+                        convert_packet_log(etl, output);
+                        return output;
+                    });
+                } catch (const std::exception& error) { message_ = error.what(); }
+            }
+            ImGui::EndDisabled();
+            if (packet_report_request_.valid()) { ImGui::SameLine(); ImGui::TextDisabled("Preparing packet preview..."); }
+            if (ImGui::Button("Export packet logs...")) {
+                if (const auto folder = choose_folder(owner)) {
+                    try {
+                        const auto archive = view->offline ? view->archive_path : data->recording_path;
+                        for (const auto& name : data->attachments) {
+                            if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos)
+                                throw std::runtime_error("Invalid packet log filename");
+                            extract_archive_attachment(archive, name, (std::filesystem::path(*folder) / name).wstring());
+                        }
+                        message_ = "Packet ETLs exported. Convert with Windows pktmon etl2pcap for PCAPNG inspection.";
+                    } catch (const std::exception& error) { message_ = error.what(); }
+                }
+            }
+        }
+        ImGui::Separator();
+    }
+
     WorkspaceStatus workspace_status() {
         WorkspaceStatus result;
+        result.view_only = view_only();
         constexpr std::array<unsigned,4> rates{250,500,1000,5000};
         result.refresh_ms = rates[driver_refresh_];
         const auto* active = active_view();
-        const auto snapshot = active && page_ >= 3 && page_ <= 5 ? active->session.snapshot() : network_snapshot();
-        if (!snapshot) return result;
+        const auto snapshot = active && (result.view_only || (page_ >= 3 && page_ <= 5)) ? active->session.snapshot() : network_snapshot();
+        if (!snapshot) { if (result.view_only) { result.label = "Report Viewer"; result.offline = true; } return result; }
         result.offline = active && active->offline;
         result.recording = active && !active->recording.empty() && !snapshot->finished;
         result.events = snapshot->total;
@@ -592,22 +856,25 @@ private:
         const auto source = active ? active->session.snapshot() : network_snapshot();
         if (ui::page_heading("Collection diagnostics",
                 "Source availability, delivery integrity and measured collector overhead",
-                source ? nullptr : "Connect to live capture",
+                source || view_only() ? nullptr : "Connect to live capture",
                 "Subscribe to TitanService for ETW events and collector health") && !source)
             start_live();
         if (!source) {
-            ui::empty_state("No capture connected", "Windows performance counters remain available. Connect to TitanService for ETW investigations.", true);
+            ui::empty_state(view_only() ? "No report loaded" : "No capture connected", view_only() ?
+                "Open a recording to inspect its captured events, source information and loss counters." :
+                "Windows performance counters remain available. Connect to TitanService for ETW investigations.", true);
         } else {
             const auto state = workspace_status();
             ui::badge(state.label.c_str(), state.tone);
             ImGui::SameLine(); ImGui::TextDisabled("%llu delivered events", static_cast<unsigned long long>(source->total));
             if (source->status && source->status != ERROR_CANCELLED) {
-                ImGui::TextWrapped("The collector could not complete this capture. Confirm TitanService is running and that another dashboard is not already connected.");
+                ImGui::TextWrapped("%s", view_only() ? "The report could not be read completely. Its source file is unchanged." :
+                    "The collector could not complete this capture. Confirm TitanService is running and that another dashboard is not already connected.");
                 if (ImGui::TreeNode("Technical details")) {
                     ImGui::Text("Windows status %lu", source->status);
                     ImGui::TextWrapped("%s", utf8(windows_error(source->status)).c_str()); ImGui::TreePop();
                 }
-                if (ImGui::Button("Reconnect collector")) start_live();
+                if (!view_only() && ImGui::Button("Reconnect collector")) start_live();
             }
             ImGui::SeparatorText("Delivery integrity");
             if (source->trace.loss_known) {
@@ -632,7 +899,10 @@ private:
             ImGui::Text("Clock type  %u", source->trace.clock_type);
             if (source->trace.clock_frequency > 0) ImGui::Text("Clock frequency  %lld Hz", static_cast<long long>(source->trace.clock_frequency));
             else ImGui::TextDisabled("Clock frequency unavailable");
-            ImGui::TextDisabled("Process table: query snapshots. System resources: Windows counters. Investigation events: ETW / ETL.");
+            ImGui::TextDisabled(view_only() ? "All readings come from the selected recording. Unrecorded values remain unavailable." :
+                "Process table: query snapshots. System resources: Windows counters. Investigation events: ETW / ETL.");
+            if (source->report && source->report->malformed)
+                ImGui::Text("Invalid dashboard records  %llu", static_cast<unsigned long long>(source->report->malformed));
         }
         ImGui::SeparatorText("Investigations");
         if (views_.empty()) ImGui::TextDisabled("No live or historical investigations open.");
@@ -847,8 +1117,8 @@ private:
         if (ui::page_heading("Kernel drivers", using_services ? "Windows service inventory · CPU attribution requires ETW samples" :
             (offline ? "Kernel images from the recording · historical investigation" : "Live kernel images · sampled execution attribution"),
             can_start_capture ? "Start live capture" : nullptr,
-            "Collect kernel event and sampled-CPU data from TitanService") && can_start_capture)
-            start_live();
+            "Choose system and driver events to record") && can_start_capture)
+            request_capture();
         if (snapshot && !trace_available)
             ImGui::TextWrapped("Capture failed. %s", utf8(windows_error(snapshot->status)).c_str());
         driver_capture_controls(owner, offline);
@@ -1098,10 +1368,10 @@ private:
         return false;
     }
 
-    void add(std::string label, TraceOptions options, std::wstring archive = {}) {
+    void add(std::string label, TraceOptions options, std::wstring archive = {}, RecordingOptions capture = {}) {
         try {
             const auto key = ++sequence_;
-            auto view = std::make_unique<View>(key, std::move(label), std::move(options), std::move(archive));
+            auto view = std::make_unique<View>(key, std::move(label), std::move(options), std::move(archive), std::move(capture));
             constexpr std::array<unsigned,4> rates{250,500,1000,5000};
             view->session.set_refresh_interval(rates[driver_refresh_]);
             view->sync();
@@ -1148,8 +1418,8 @@ private:
     void capture(HWND, View* view) {
         if (ImGui::Begin(capture_window)) {
             ImGui::SeparatorText("New capture");
-            ImGui::TextWrapped("TitanService provides live system, driver, disk and network events.");
-            if (ImGui::Button("Connect to live capture", ImVec2(-1, 0))) start_live();
+            ImGui::TextWrapped("Record selected system events into a .titan file.");
+            if (!view_only() && ImGui::Button("Start capture...", ImVec2(-1, 0))) request_capture();
             if (view) {
                 ImGui::Spacing();
                 ImGui::SeparatorText("Active session");
@@ -1537,6 +1807,11 @@ private:
                 ImGui::SeparatorText("Provider and activity");
                 ImGui::TextWrapped("%s", guid_text(event.provider).c_str());
                 ImGui::TextWrapped("%s", guid_text(event.activity).c_str());
+                if (is_dashboard_record(event)) {
+                    ImGui::SeparatorText("Recorded dashboard data");
+                    for (const auto& [label, value] : report_event_fields(event))
+                        ImGui::TextWrapped("%s: %s", label.c_str(), value.c_str());
+                } else {
                 ImGui::SeparatorText("Stack");
                 if (event.related_raw) {
                     ImGui::Text("Related timestamp %lld", static_cast<long long>(event.related_raw));
@@ -1555,6 +1830,7 @@ private:
                 for (std::size_t i = 0; i < frames->size(); ++i) {
                     ImGui::Text("%zu   0x%016llX", i, static_cast<unsigned long long>((*frames)[i]));
                 }
+                }
             } else {
                 ImGui::TextDisabled("Select a record in the event stream.");
             }
@@ -1568,7 +1844,7 @@ private:
                 const auto& data = *view->data;
                 ImGui::TextColored(data.status ? attention : accent, "%s", status_text(*view));
                 if (data.status != ERROR_SUCCESS && data.status != ERROR_CANCELLED) {
-                    ImGui::TextWrapped("%s", utf8(windows_error(data.status)).c_str());
+                    ImGui::TextWrapped("%s", data.error.empty() ? utf8(windows_error(data.status)).c_str() : data.error.c_str());
                 }
                 if (view->frozen) {
                     ImGui::TextDisabled("Display frozen");
@@ -1610,7 +1886,7 @@ private:
                     ImGui::TextDisabled("ETW integrity totals pending.");
                 }
                 if (!view->recording.empty()) {
-                    ImGui::SeparatorText("ETL recording");
+                    ImGui::SeparatorText("Recording file");
                     ImGui::TextWrapped("%s", view->recording.c_str());
                 }
             } else {
@@ -1625,6 +1901,10 @@ private:
     std::chrono::steady_clock::time_point last_snapshot_time_{};
     std::vector<std::unique_ptr<View>> views_;
     std::string message_;
+    CaptureSelection capture_selection_;
+    bool capture_requested_{};
+    std::string capture_error_;
+    std::wstring elevated_recording_;
     std::uint32_t sequence_{};
     std::uint32_t active_{};
     std::uint32_t activate_{};
@@ -1656,6 +1936,10 @@ private:
     int page_{};
     bool dark_{true}, theme_changed_{};
     bool trace_details_{}, recent_live_{true}, recent_recording_{};
+    bool report_viewer_{};
+    std::future<std::filesystem::path> packet_report_request_;
+    std::vector<std::filesystem::path> packet_report_directories_;
+    std::size_t packet_report_selection_{};
 };
 
 }
@@ -1665,7 +1949,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     using namespace titan::dashboard;
     std::chrono::milliseconds smoke{};
     bool explicit_input{}, check_standard_user{};
-    bool check_performance{};
+    bool check_performance{}, check_report_viewer{};
     bool check_disk{};
     bool check_drivers{}, check_transfers{}, check_detail{}, check_detail_transfers{}, check_driver_detail{}, check_packet_file{};
     bool check_packet_decryption{};
@@ -1674,6 +1958,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     unsigned check_watched{};
     int argument_count{};
     auto* arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
+    bool report_viewer = arguments && argument_count &&
+        _wcsicmp(std::filesystem::path(arguments[0]).filename().c_str(), L"TitanReportViewer.exe") == 0;
+    for (int i = 1; arguments && i < argument_count; ++i)
+        if (std::wstring_view(arguments[i]) == L"--report-viewer") report_viewer = true;
+    if (report_viewer) for (int i = 1; arguments && i < argument_count; ++i) {
+        const std::wstring_view option(arguments[i]);
+        if (option == L"--live" || option == L"--record-capture" || option == L"--capture-options" ||
+            option == L"--end-process-admin" || option == L"--stop-driver-service" || option == L"--inspect-wfp-pid" ||
+            option == L"--check-live-packets" || option == L"--wfp-duration") {
+            LocalFree(arguments); return ERROR_NOT_SUPPORTED;
+        }
+    }
     if (arguments && argument_count >= 2 && std::wstring_view(arguments[1]) == L"--end-process-admin") {
         ProcessIdentity identity;
         const auto parse = [](const wchar_t* value, auto& number) {
@@ -1701,12 +1997,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         LocalFree(arguments);
         return static_cast<int>(request_driver_stop(image, service));
     }
-    Dashboard application;
+    configure_report_viewer(report_viewer);
+    Dashboard application(report_viewer);
+    if (report_viewer) explicit_input = true;
     for (int i = 1; arguments && i < argument_count; ++i) {
         const std::wstring_view argument(arguments[i]);
-        if (argument == L"--open" && i + 1 < argument_count) {
+        if (argument == L"--record-capture" && i + 2 < argument_count) {
+            const std::wstring path(arguments[++i]);
+            const auto digits = titan::utf8(arguments[++i]);
+            unsigned mask{};
+            const auto end = digits.data() + digits.size();
+            const auto parsed = std::from_chars(digits.data(), end, mask);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (mask & ~CaptureSelection::all) ||
+                !CaptureSelection::from_mask(mask).valid()) { LocalFree(arguments); return ERROR_INVALID_PARAMETER; }
+            application.begin_recording(path, mask);
+            explicit_input = true;
+        } else if (argument == L"--open" && i + 1 < argument_count) {
             application.open(arguments[++i]);
             explicit_input = true;
+        } else if (report_viewer && !argument.starts_with(L"--") &&
+            (_wcsicmp(std::filesystem::path(argument).extension().c_str(), L".titan") == 0 ||
+             _wcsicmp(std::filesystem::path(argument).extension().c_str(), L".etl") == 0)) {
+            application.open(std::wstring(argument));
         } else if (argument == L"--open-packets" && i + 1 < argument_count) {
             const std::filesystem::path path(arguments[++i]);
             std::uint32_t frame{};
@@ -1721,6 +2033,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             explicit_input = true;
         } else if (argument == L"--live") {
             application.start_live();
+            explicit_input = true;
+        } else if (argument == L"--capture-options") {
+            application.request_capture();
             explicit_input = true;
         } else if (argument == L"--check-standard-user") {
             check_standard_user = true;
@@ -1781,6 +2096,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             }
         } else if (argument == L"--check-performance") {
             check_performance = true;
+        } else if (argument == L"--check-report-viewer") {
+            check_report_viewer = true;
         } else if (argument == L"--smoke-ms" && i + 1 < argument_count) {
             unsigned duration{};
             const auto value = titan::utf8(arguments[++i]);
@@ -1821,5 +2138,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (result == 0 && smoke.count() && check_packet_file && !application.packet_file_ready()) return 9;
     if (result == 0 && smoke.count() && check_packet_decryption && !application.packet_decryption_ready()) return 10;
     if (result == 0 && smoke.count() && check_live_packets && !application.live_packets_ready()) return 11;
+    if (result == 0 && smoke.count() && check_report_viewer && !application.report_viewer_ready()) return 12;
     return result;
 }

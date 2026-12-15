@@ -28,22 +28,44 @@ enable_language(RC)
 add_library(titan_dashboard_icon OBJECT TitanDashboard.rc)
 set_source_files_properties(TitanDashboard.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/TitanDashboard.ico;${CMAKE_CURRENT_SOURCE_DIR}/assets/titan-logo.png")
-add_executable(TitanDashboard WIN32 Dashboard.cpp Native.cpp Theme.cpp Workspace.cpp Session.cpp Performance.cpp ProcessActions.cpp
+add_library(titan_dashboard_app OBJECT Dashboard.cpp Native.cpp Theme.cpp Workspace.cpp Session.cpp CaptureRecording.cpp ReportData.cpp Performance.cpp ProcessActions.cpp
     DriverProcess.cpp ExecutionActions.cpp ProcessIcons.cpp DriverDetails.cpp DriverIdentity.cpp DriverProfileView.cpp NetworkActivity.cpp TraceOverview.cpp
     PacketDecode.cpp PacketFile.cpp PacketInspector.cpp PacketTcp.cpp
-    TlsCrypto.cpp TlsRecords.cpp WfpCapture.cpp $<TARGET_OBJECTS:titan_dashboard_icon>)
-target_compile_features(TitanDashboard PRIVATE cxx_std_23)
-target_compile_definitions(TitanDashboard PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_include_directories(TitanDashboard PRIVATE "${PROJECT_SOURCE_DIR}")
-target_link_libraries(TitanDashboard PRIVATE titan_correlation titan_storage titan_dashboard_gui
+    TlsCrypto.cpp TlsRecords.cpp WfpCapture.cpp)
+target_compile_features(titan_dashboard_app PRIVATE cxx_std_23)
+target_compile_definitions(titan_dashboard_app PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(titan_dashboard_app PRIVATE "${PROJECT_SOURCE_DIR}")
+target_link_libraries(titan_dashboard_app PRIVATE titan_correlation titan_storage titan_dashboard_gui
     comdlg32 shell32 ole32 oleaut32 wbemuuid pdh iphlpapi advapi32 gdi32 ws2_32 uuid bcrypt
     wintrust crypt32 version windowscodecs titan_symbols)
-if(MINGW)
-    target_link_options(TitanDashboard PRIVATE -municode)
-endif()
+foreach(application TitanDashboard TitanReportViewer)
+    add_executable(${application} WIN32 $<TARGET_OBJECTS:titan_dashboard_icon>)
+    target_link_libraries(${application} PRIVATE titan_dashboard_app)
+    titan_unicode(${application})
+endforeach()
 
-install(TARGETS TitanDashboard RUNTIME DESTINATION bin COMPONENT dashboard)
+install(TARGETS TitanDashboard TitanReportViewer RUNTIME DESTINATION bin COMPONENT dashboard)
 if(BUILD_TESTING)
+    add_executable(TitanReportViewerTests "${PROJECT_SOURCE_DIR}/Tests/ReportViewer.cpp" Session.cpp CaptureRecording.cpp ReportData.cpp)
+    target_include_directories(TitanReportViewerTests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(TitanReportViewerTests PRIVATE titan_correlation titan_storage)
+    titan_unicode(TitanReportViewerTests)
+    add_test(NAME report-viewer COMMAND TitanReportViewerTests)
+    set(report_fixture "${CMAKE_CURRENT_BINARY_DIR}/report-viewer-fixture.titan")
+    add_test(NAME report-viewer-fixture COMMAND TitanReportViewerTests --fixture "${report_fixture}")
+    set_tests_properties(report-viewer-fixture PROPERTIES FIXTURES_SETUP report-viewer-data)
+    add_test(NAME report-viewer-ui COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
+        "${PROJECT_SOURCE_DIR}/Tests/ReportViewerSmoke.ps1" -Viewer "$<TARGET_FILE:TitanReportViewer>" -Fixture "${report_fixture}")
+    set_tests_properties(report-viewer-ui PROPERTIES FIXTURES_REQUIRED report-viewer-data RUN_SERIAL TRUE)
+    add_test(NAME report-viewer-fixture-cleanup COMMAND "${CMAKE_COMMAND}" -E rm -f "${report_fixture}")
+    set_tests_properties(report-viewer-fixture-cleanup PROPERTIES FIXTURES_CLEANUP report-viewer-data)
+    add_executable(TitanCaptureRecordingTests "${PROJECT_SOURCE_DIR}/Tests/CaptureRecording.cpp"
+        Session.cpp CaptureRecording.cpp ReportData.cpp)
+    target_include_directories(TitanCaptureRecordingTests PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(TitanCaptureRecordingTests PRIVATE titan_correlation titan_storage)
+    titan_unicode(TitanCaptureRecordingTests)
+    add_test(NAME capture-recording COMMAND TitanCaptureRecordingTests
+        "${PROJECT_SOURCE_DIR}/Documentation/Samples/PerfView-SelfDescribingSingleEvent.etl")
     add_executable(TitanProcessIconTests "${PROJECT_SOURCE_DIR}/Tests/ProcessIcons.cpp" ProcessIcons.cpp)
     target_compile_features(TitanProcessIconTests PRIVATE cxx_std_23)
     target_include_directories(TitanProcessIconTests PRIVATE "${PROJECT_SOURCE_DIR}")

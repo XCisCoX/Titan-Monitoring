@@ -198,7 +198,7 @@ public:
                         if (ImGui::MenuItem("Copy executable path", nullptr, false, !app.path.empty()))
                             ImGui::SetClipboardText(app.path.c_str());
                         if (ImGui::MenuItem("Live packets...", nullptr, false,
-                            !last_->finished && app.pid != unknown_id && app.generation > 0))
+                            bool(inspect) && !last_->finished && app.pid != unknown_id && app.generation > 0))
                             inspect(app.pid, app.generation, app.name);
                         ImGui::EndPopup();
                     }

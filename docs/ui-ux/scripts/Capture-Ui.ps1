@@ -5,6 +5,8 @@ param(
     [ValidateSet('comfortable','compact','expert')] [string] $Density = 'compact',
     [switch] $Collapsed,
     [string] $Suffix = '',
+    [string] $Report = '',
+    [uint32] $ReportProcessId = 7001,
     [int] $Width = 1280,
     [int] $Height = 800,
     [ValidateRange(1,60)] [int] $WarmupSeconds = 4,
@@ -52,6 +54,8 @@ $repository = [IO.Path]::GetFullPath("$PSScriptRoot\..\..\..")
 $destination = Join-Path $repository "docs\ui-ux\screenshots\$Phase"
 New-Item -ItemType Directory -Force -Path $destination | Out-Null
 $exePath = (Resolve-Path -LiteralPath $Executable).Path
+$reportMode = [IO.Path]::GetFileName($exePath) -ieq 'TitanReportViewer.exe'
+$reportPath = if ($Report) { (Resolve-Path -LiteralPath $Report).Path } else { '' }
 $revision = (& git -C $repository rev-parse --short HEAD) 2>$null
 $revision = if ($revision) { "$revision+working-tree" } else { 'unrecorded' }
 $suffixLabel = if (-not $Suffix) { '' } elseif ($Suffix.StartsWith('-')) { $Suffix } else { "-$Suffix" }
@@ -68,6 +72,7 @@ $screenSpecs = @{
     'driver-details'  = @{ page = 4; arguments = @('--inspect-driver','TitanMonitor.sys') }
     diagnostics     = @{ page = 5; arguments = @() }
     settings        = @{ page = 6; arguments = @() }
+    capture         = @{ page = 0; arguments = @('--capture-options') }
 }
 $records = @()
 $profile = Join-Path ([IO.Path]::GetTempPath()) ("titan-capture-" + [guid]::NewGuid().ToString('N'))
@@ -79,9 +84,24 @@ foreach ($screen in $Screens) {
     $dark = if ($Theme -eq 'dark') { 1 } else { 0 }
     $densityValue = switch ($Density) { 'comfortable' { 0 } 'expert' { 2 } default { 1 } }
     $collapsedValue = if ($Collapsed) { 1 } else { 0 }
-    Set-Content -LiteralPath (Join-Path $profile 'TitanObservatory\workspace.ini') -Encoding ascii -Value @(
+    $workspaceFile = if ($reportMode) { 'workspace-viewer.ini' } else { 'workspace.ini' }
+    Set-Content -LiteralPath (Join-Path $profile "TitanObservatory\$workspaceFile") -Encoding ascii -Value @(
         "dark $dark", "density $densityValue", "collapsed $collapsedValue", 'inspector 340', "page $($spec.page)")
     $argsForScreen = @($spec.arguments) + @('--smoke-ms',"$([Math]::Max(25000, ($WarmupSeconds + 20) * 1000))")
+    if ($reportPath) {
+        $pageArguments = switch ($screen) {
+            overview { @('--metric','0') }
+            processes { @('--activity') }
+            network { @('--network-activity') }
+            timeline { @('--trace-overview') }
+            drivers { @('--drivers') }
+            diagnostics { @('--diagnostics') }
+            settings { @('--settings') }
+            'process-details' { @('--inspect-pid',"$ReportProcessId") }
+            default { @() }
+        }
+        $argsForScreen = @('--report-viewer','--open',('"' + $reportPath + '"')) + @($pageArguments) + @('--smoke-ms','25000')
+    }
     $started = [Diagnostics.Stopwatch]::StartNew()
     $previousProfile = $env:LOCALAPPDATA
     $env:LOCALAPPDATA = $profile
@@ -151,7 +171,7 @@ foreach ($screen in $Screens) {
             WindowAvailableMs=[Math]::Round($startupMs,1);WorkingSetBytes=$process.WorkingSet64
             CapturedUtc=[DateTime]::UtcNow.ToString('o');Arguments=$argsForScreen
             WarmupSeconds=$WarmupSeconds
-            DataMode= if($screen -eq 'timeline'){'Repository ETL sample replay'}else{'Local counters; no service subscription'}
+            DataMode= if($reportPath){'Recorded report; no live source'}elseif($screen -eq 'timeline'){'Repository ETL sample replay'}else{'Local counters; no service subscription'}
         }
         Write-Output "Captured $screen -> $file"
     } finally {
@@ -177,5 +197,11 @@ $replaced = @($Screens | ForEach-Object { "$_$suffixLabel" })
 @($previous | Where-Object { ("" + $_.Screen) -notin $replaced }) + @($records) |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding utf8
 } finally {
+    $resolvedProfile = [IO.Path]::GetFullPath($profile)
+    $expectedRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+    if (-not $resolvedProfile.StartsWith($expectedRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($resolvedProfile) -notmatch '^titan-capture-[0-9a-f]{32}$') {
+        throw "Refusing to remove unexpected UI test profile: $resolvedProfile"
+    }
     Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction SilentlyContinue
 }

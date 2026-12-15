@@ -14,6 +14,8 @@ struct ID3D11Device;
 
 namespace titan::dashboard {
 struct Snapshot;
+struct ReportData;
+struct RecordingChannel;
 // Real workspace actions offered by the Overview header. They are the same
 // operations as the navigation-level commands; nothing new is privileged.
 struct OverviewActions {
@@ -21,7 +23,7 @@ struct OverviewActions {
 };
 class Performance {
 public:
-    Performance();
+    explicit Performance(bool report_viewer = false);
     ~Performance();
     void set_device(ID3D11Device* device);
     void inspect(std::uint32_t pid, bool live_packets = false);
@@ -30,6 +32,8 @@ public:
     void draw_overview(std::span<const DiskRate> disk_rates, bool disk_loss, bool disk_capture,
                        const OverviewActions& actions = {});
     void set_network_source(std::shared_ptr<const Snapshot> source);
+    void set_report_source(std::shared_ptr<const ReportData> source, bool view_only);
+    void set_recording_channel(std::shared_ptr<RecordingChannel> channel);
     bool draw_activity();
     std::optional<PacketTarget> take_packet_target();
     void find_process(std::uint32_t pid);
@@ -40,6 +44,7 @@ public:
     bool presentation_paused() const;
     void request_watch(std::uint32_t pid);
     bool ready() const;
+    bool report_view_only() const;
     std::size_t ready_watches() const;
     bool watched_transfers_ready() const;
     // Latest physical-adapter throughput from the performance sampler, in

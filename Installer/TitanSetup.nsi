@@ -329,6 +329,7 @@ trust_enroll:
     ${EndIf}
     CreateShortcut "$SMPROGRAMS\TITAN Kernel Observatory.lnk" "$INSTDIR\bin\TitanDashboard.exe" "--live"
     CreateShortcut "$SMPROGRAMS\TITAN Driver Profiling.lnk" "$INSTDIR\bin\TitanDashboard.exe" "--live --drivers"
+    CreateShortcut "$SMPROGRAMS\TITAN Report Viewer.lnk" "$INSTDIR\bin\TitanReportViewer.exe"
     ${If} $Result == "3010"
       SetRebootFlag true
       SetErrorLevel 3010
@@ -403,6 +404,7 @@ Section "Uninstall"
   ${EndIf}
   Delete "$SMPROGRAMS\TITAN Kernel Observatory.lnk"
   Delete "$SMPROGRAMS\TITAN Driver Profiling.lnk"
+  Delete "$SMPROGRAMS\TITAN Report Viewer.lnk"
   DeleteRegKey HKLM "${PRODUCT_KEY}"
   !insertmacro CleanupProduct
   ${If} $Result == "3010"

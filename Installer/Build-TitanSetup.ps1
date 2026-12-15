@@ -17,7 +17,7 @@ $stage = (Resolve-Path -LiteralPath $StageDirectory).Path
 $output = [IO.Path]::GetFullPath($OutputFile)
 $compiler = (Get-Command $MakeNsis -CommandType Application).Source
 
-foreach ($name in @('TitanDashboard', 'TitanService', 'TitanCollector', 'TitanCLI', 'TitanBenchmark', 'TitanDriverSetup', 'TitanDriverWorkload')) {
+foreach ($name in @('TitanDashboard', 'TitanReportViewer', 'TitanService', 'TitanCollector', 'TitanCLI', 'TitanBenchmark', 'TitanDriverSetup', 'TitanDriverWorkload')) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage "bin\$name.exe") -PathType Leaf)) {
         throw "The staged package is missing bin\$name.exe. Build TITAN and run cmake --install first."
     }

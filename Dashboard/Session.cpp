@@ -8,6 +8,7 @@
 #include <cmath>
 #include <deque>
 #include <map>
+#include <limits>
 #include <new>
 #include <utility>
 #include <unordered_map>
@@ -25,11 +26,12 @@ std::int64_t half_index(std::int64_t value) noexcept {
 
 class Accumulator {
 public:
+    explicit Accumulator(bool paged = false, std::uint64_t offset = 0) : paged_(paged), offset_(offset) {}
     void append(const Event& event, const TraceStats& trace) {
         const auto track = static_cast<std::size_t>(track_for(event.kind));
         ++total_;
         ++counts_[track];
-        if (rows_.size() == retained_events) {
+        if (!paged_ && rows_.size() == retained_events) {
             rows_.pop_front();
         }
         Row row{total_, event, correlation_.consume(event)};
@@ -50,7 +52,8 @@ public:
                                                           row.event.frames.begin() + displayed_frames);
             row.detail_truncated = true;
         }
-        rows_.push_back(std::move(row));
+        if (!paged_ || (total_ > offset_ && total_ - offset_ <= retained_events))
+            rows_.push_back(std::move(row));
 
         if (!std::isfinite(event.seconds) || std::abs(event.seconds) > 1e12) {
             return;
@@ -95,6 +98,8 @@ public:
     std::shared_ptr<Snapshot> snapshot(const TraceStats& trace) const {
         auto result = std::make_shared<Snapshot>();
         result->total = total_;
+        result->paged = paged_;
+        result->row_offset = offset_;
         result->evicted = total_ - rows_.size();
         result->scheduling_gaps = correlation_.gaps();
         result->counts = counts_;
@@ -211,6 +216,8 @@ private:
     std::map<std::int64_t, Counts> buckets_;
     Counts counts_{};
     std::uint64_t total_{};
+    bool paged_{};
+    std::uint64_t offset_{};
     double width_{0.001};
     double first_{};
     double last_{};
@@ -266,12 +273,14 @@ const char* track_name(Track track) noexcept {
     return "";
 }
 
-Session::Session(TraceOptions options, std::wstring archive)
+Session::Session(TraceOptions options, std::wstring archive, RecordingOptions recording)
     : snapshot_(std::make_shared<Snapshot>()),
-      worker_([this, options = std::move(options), archive = std::move(archive),
+      replay_options_(options), replay_archive_(archive),
+      recording_channel_(recording.path.empty() ? nullptr : std::make_shared<RecordingChannel>(recording.selection)),
+      worker_([this, options = std::move(options), archive = std::move(archive), recording = std::move(recording),
                failure = std::make_shared<Snapshot>()]
               (const std::stop_token stop) {
-          run(options, archive, stop, failure);
+          run(options, archive, recording, stop, failure, {INFINITY, 0, !options.input.empty() || !archive.empty()});
       }) {}
 
 std::shared_ptr<const Snapshot> Session::snapshot() const noexcept {
@@ -282,17 +291,83 @@ void Session::stop() noexcept {
     worker_.request_stop();
 }
 
-void Session::run(const TraceOptions& options, const std::wstring& archive, std::stop_token stop,
-                  const std::shared_ptr<Snapshot>& failure) noexcept {
+void Session::seek(double through, std::uint64_t row_offset) {
+    if (replay_options_.input.empty() && replay_archive_.empty()) return;
+    if (std::isnan(through)) return;
+    worker_.request_stop();
+    if (worker_.joinable()) worker_.join();
+    snapshot_.store(std::make_shared<Snapshot>(), std::memory_order_release);
+    worker_ = std::jthread([this, through, row_offset, failure = std::make_shared<Snapshot>()](std::stop_token stop) {
+        run(replay_options_, replay_archive_, {}, stop, failure, {through, row_offset, true});
+    });
+}
+
+void Session::run(const TraceOptions& options, const std::wstring& archive, const RecordingOptions& recording, std::stop_token stop,
+                  const std::shared_ptr<Snapshot>& failure, ReplayOptions replay) noexcept {
     TraceStats stats{};
+    std::unique_ptr<ArchiveWriter> writer;
+    PacketRecording packets;
+    CpuUsageRecording cpu_usage;
+    std::wstring pending;
+    std::string write_error;
     try {
-        Accumulator accumulator;
+        if (!recording.path.empty()) {
+            if (options.service_feed || !archive.empty())
+                throw std::invalid_argument("Recording requires a dedicated ETW source");
+            if (std::filesystem::exists(recording.path)) throw std::runtime_error("Recording file already exists");
+            std::filesystem::create_directories(std::filesystem::path(recording.path).parent_path());
+            pending = recording.path + L".partial";
+            writer = std::make_unique<ArchiveWriter>(pending,
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()), false);
+            if (recording.packets) packets.start(recording.path);
+            if ((recording.selection & 1u) && options.input.empty()) cpu_usage.start();
+        }
+        Accumulator accumulator(replay.paged, replay.row_offset);
+        std::optional<ReportBuilder> report;
+        if (replay.paged) report.emplace();
         auto publish_at = Clock::now();
-        const auto sink = [&](const Event& event) {
+        bool configuration_written{};
+        const auto append = [&](const Event& event) {
+            if (writer) {
+                try {
+                    if (!configuration_written) {
+                        Event configuration;
+                        configuration.raw = event.raw; configuration.seconds = event.seconds;
+                        configuration.kind = Kind::custom;
+                        configuration.provider = instrumentation::provider;
+                        configuration.name = "TITAN capture categories (bit mask)";
+                        configuration.has_value = true;
+                        configuration.value = recording.selection;
+                        configuration.frames.clear();
+                        writer->append(configuration);
+                        configuration_written = true;
+                    }
+                    writer->append(event);
+                } catch (const std::exception& error) { write_error = error.what(); throw; }
+            }
             accumulator.append(event, stats);
+            if (report) report->consume(event);
+        };
+        const auto drain_cpu = [&] {
+            if (stats.clock_frequency <= 0 || !stats.origin) return;
+            for (auto& sample : cpu_usage.take()) {
+                sample.seconds = double(sample.raw - stats.origin) / double(stats.clock_frequency);
+                append(sample);
+            }
+            if (recording_channel_) for (auto& sample : recording_channel_->take()) {
+                sample.seconds = double(sample.raw - stats.origin) / double(stats.clock_frequency);
+                append(sample);
+            }
+        };
+        const auto sink = [&](const Event& event) {
+            if (event.seconds > replay.through) return;
+            append(event);
             if (const auto now = Clock::now(); now >= publish_at) {
+                drain_cpu();
                 auto result = accumulator.snapshot(stats);
                 result->trace = stats;
+                result->recording_path = recording.path;
+                if (report) result->report = report->snapshot(stats.logical_processors);
                 snapshot_.store(std::move(result), std::memory_order_release);
                 publish_at = now + std::chrono::milliseconds(refresh_ms_.load());
             }
@@ -300,20 +375,61 @@ void Session::run(const TraceOptions& options, const std::wstring& archive, std:
         DWORD status = ERROR_SUCCESS;
         if (options.service_feed) status = live::consume(sink, stop, stats);
         else if (archive.empty()) status = run_trace(options, sink, stop, stats);
-        else stats = replay_archive(archive, sink, stop, -INFINITY, INFINITY, &stats);
+        else stats = replay_archive(archive, sink, stop, -INFINITY, replay.through, &stats);
+        cpu_usage.stop();
+        if (recording_channel_) recording_channel_->closed = true;
+        drain_cpu();
+        if (!write_error.empty()) throw std::runtime_error(write_error);
+        bool saved{};
+        std::vector<std::string> attachments;
+        if (writer) {
+            if (recording.packets) {
+                packets.stop();
+                packets.embed(*writer);
+            }
+            const bool complete = status == ERROR_SUCCESS || status == ERROR_CANCELLED;
+            writer->finish(stats, complete);
+            writer.reset();
+            if (complete) {
+                // Never overwrite another recording, including one created since capture began.
+                if (!MoveFileExW(pending.c_str(), recording.path.c_str(), MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("Cannot finalize recording (Windows status " + std::to_string(GetLastError()) + ")");
+                saved = true;
+                packets.cleanup();
+            }
+            attachments = archive_attachments(saved ? recording.path : pending);
+        } else if (!archive.empty()) attachments = archive_attachments(archive);
         accumulator.finish();
         auto result = accumulator.snapshot(stats);
         result->trace = stats;
         result->status = status;
         result->finished = true;
         result->cancelled = stop.stop_requested();
+        result->recording_path = saved ? recording.path : pending;
+        result->recording_saved = saved;
+        result->attachments = std::move(attachments);
+        if (report) result->report = report->snapshot(stats.logical_processors);
         snapshot_.store(std::move(result), std::memory_order_release);
         return;
     } catch (const std::bad_alloc&) {
         failure->status = ERROR_NOT_ENOUGH_MEMORY;
+    } catch (const std::exception& error) {
+        failure->status = ERROR_UNHANDLED_EXCEPTION;
+        failure->error = error.what();
     } catch (...) {
         failure->status = ERROR_UNHANDLED_EXCEPTION;
     }
+    if (recording_channel_) recording_channel_->closed = true;
+    try { packets.stop(); } catch (...) {}
+    try { if (writer) writer->finish(stats, false); } catch (...) {}
+    writer.reset();
+    std::error_code file_error;
+    if (!pending.empty() && std::filesystem::exists(pending, file_error)) failure->recording_path = pending;
+    const auto recent = snapshot_.load(std::memory_order_acquire);
+    failure->total = recent->total;
+    failure->counts = recent->counts;
+    failure->first = recent->first;
+    failure->last = recent->last;
     failure->trace = stats;
     failure->finished = true;
     failure->cancelled = stop.stop_requested();

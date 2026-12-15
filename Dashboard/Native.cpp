@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -31,6 +32,89 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 namespace titan::dashboard {
+static bool report_viewer_window{};
+void configure_report_viewer(bool enabled) { report_viewer_window = enabled; }
+DWORD launch_report_viewer(HWND owner, const std::wstring& path) {
+    if (path.find(L'"') != std::wstring::npos) return ERROR_INVALID_NAME;
+    wchar_t current[32768]{};
+    const auto length = GetModuleFileNameW(nullptr, current, static_cast<DWORD>(std::size(current)));
+    if (!length || length >= std::size(current)) return ERROR_BAD_PATHNAME;
+    const auto executable = (std::filesystem::path(current).parent_path() / L"TitanReportViewer.exe").wstring();
+    const auto arguments = path.empty() ? std::wstring{} : L"--open \"" + path + L"\"";
+    SHELLEXECUTEINFOW request{}; request.cbSize = sizeof(request); request.hwnd = owner;
+    request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    request.lpFile = executable.c_str(); request.lpParameters = arguments.c_str(); request.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&request)) return GetLastError();
+    if (request.hProcess) CloseHandle(request.hProcess);
+    return ERROR_SUCCESS;
+}
+bool is_administrator() noexcept {
+    HANDLE token{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD length{};
+    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &length) &&
+        elevation.TokenIsElevated;
+    CloseHandle(token);
+    return elevated;
+}
+
+DWORD launch_elevated_capture(HWND owner, const std::wstring& output, unsigned selection) {
+    // Paths are a single quoted Windows argument; quotes cannot occur in a valid filename.
+    if (output.empty() || output.find(L'"') != std::wstring::npos) return ERROR_INVALID_NAME;
+    wchar_t executable[32768]{};
+    const auto length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+    if (!length || length >= std::size(executable)) return ERROR_BAD_PATHNAME;
+    const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    struct Apartment {
+        HRESULT initialized;
+        ~Apartment() { if (SUCCEEDED(initialized)) CoUninitialize(); }
+    } apartment{initialized};
+    const auto arguments = L"--record-capture \"" + output + L"\" " + std::to_wstring(selection);
+    SHELLEXECUTEINFOW request{};
+    request.cbSize = sizeof(request);
+    request.hwnd = owner;
+    request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    request.lpVerb = L"runas";
+    request.lpFile = executable;
+    request.lpParameters = arguments.c_str();
+    request.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&request)) return GetLastError();
+    if (request.hProcess) CloseHandle(request.hProcess);
+    return ERROR_SUCCESS;
+}
+
+std::wstring default_recordings_folder() {
+    PWSTR documents{};
+    const auto result = SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, &documents);
+    if (FAILED(result)) return {};
+    const auto path = (std::filesystem::path(documents) / L"TitanMonitorRecords").wstring();
+    CoTaskMemFree(documents);
+    return path;
+}
+
+std::optional<std::wstring> choose_folder(HWND owner, const std::wstring& initial) {
+    const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    std::optional<std::wstring> result;
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+        dialog->SetTitle(L"Choose TITAN recordings folder");
+        Microsoft::WRL::ComPtr<IShellItem> folder;
+        if (!initial.empty() && SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&folder))))
+            dialog->SetFolder(folder.Get());
+        if (SUCCEEDED(dialog->Show(owner)) && SUCCEEDED(dialog->GetResult(&folder))) {
+            PWSTR path{};
+            if (SUCCEEDED(folder->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                result = path;
+                CoTaskMemFree(path);
+            }
+        }
+    }
+    dialog.Reset();
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    return result;
+}
 DWORD run_elevated_dashboard_action(const std::wstring& arguments, DWORD& action_status) {
     std::wstring executable(32768, L'\0');
     const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
@@ -244,7 +328,12 @@ std::string settings_path() {
     const auto folder = std::filesystem::path(local.data()) / L"TitanObservatory";
     std::error_code error;
     std::filesystem::create_directories(folder, error);
-    return error ? std::string{} : utf8((folder / L"dashboard.ini").wstring());
+    if (error) return {};
+    if (report_viewer_window && !std::filesystem::exists(folder / L"report-viewer.ini", error))
+        std::filesystem::copy_file(folder / L"dashboard.ini", folder / L"report-viewer.ini", std::filesystem::copy_options::skip_existing, error);
+    // Missing initial layout is normal; ImGui will create it on exit.
+    if (report_viewer_window) error.clear();
+    return error ? std::string{} : utf8((folder / (report_viewer_window ? L"report-viewer.ini" : L"dashboard.ini")).wstring());
 }
 
 void configure_font(float scale) {
@@ -399,7 +488,7 @@ std::optional<std::wstring> choose_file(HWND owner, FileDialog purpose) {
     dialog.lpstrDefExt = L"etl";
     switch (purpose) {
     case FileDialog::open_trace:
-        dialog.lpstrFilter = L"TITAN and ETW recordings\0*.titan;*.etl\0All files\0*.*\0\0";
+        dialog.lpstrFilter = L"TITAN and ETW recordings\0*.titan;*.titan.partial;*.etl\0All files\0*.*\0\0";
         break;
     case FileDialog::export_csv:
         dialog.lpstrFilter = L"CSV files (*.csv)\0*.csv\0\0";
@@ -487,7 +576,7 @@ int run_native(HINSTANCE instance, const std::function<void(HWND, ID3D11Device*)
         x = screen.rcWork.left + (available_width - width) / 2;
         y = screen.rcWork.top + (available_height - height) / 2;
     }
-    const auto window = CreateWindowExW(0, window_class, application_name, WS_OVERLAPPEDWINDOW,
+    const auto window = CreateWindowExW(0, window_class, report_viewer_window ? L"TITAN Monitor - Report Viewer" : application_name, WS_OVERLAPPEDWINDOW,
         x, y, width, height, nullptr, nullptr, instance, &state);
     if (!window) {
         if (!smoke_duration.count()) {

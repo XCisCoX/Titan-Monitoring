@@ -8,16 +8,18 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string_view>
 
 namespace titan::dashboard {
 namespace {
 constexpr std::array titles{"Overview", "Processes", "Network", "Live timeline", "Kernel drivers", "Diagnostics", "Settings"};
-std::filesystem::path preferences_path() {
+std::filesystem::path preferences_path(bool report_viewer) {
     wchar_t local[32768]{};
     const auto count = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 32768);
     if (!count || count >= 32768) return {};
-    return std::filesystem::path(local) / L"TitanObservatory" / L"workspace.ini";
+    return std::filesystem::path(local) / L"TitanObservatory" / (report_viewer ? L"workspace-viewer.ini" : L"workspace.ini");
 }
 const char* short_state_label(const std::string& label) {
     if (label == "Live collector") return "Live";
@@ -55,11 +57,25 @@ void icon(int kind, ImVec2 p, float size, ImU32 color) {
     } else {draw->AddCircle(point(.5f,.5f),size*.37f,color,12,1.5f);draw->AddCircle(point(.5f,.5f),size*.13f,color,12,1.5f);}
 }
 }
-Workspace::Workspace() {
-    std::ifstream input(preferences_path());
+Workspace::Workspace(bool report_viewer) : report_viewer_(report_viewer) {
+    recordings_folder_ = default_recordings_folder();
+    std::ifstream input(preferences_path(report_viewer_));
+    if (report_viewer_ && !input) { input.clear(); input.open(preferences_path(false)); }
     std::string key;
     double value{};
-    while (input >> key >> value) {
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        if (!(row >> key)) continue;
+        if (key == "recordings_folder") {
+            std::string path;
+            if (row >> std::quoted(path); !path.empty()) {
+                try { recordings_folder_ = std::filesystem::path(std::u8string(path.begin(), path.end())).wstring(); }
+                catch (const std::filesystem::filesystem_error&) {}
+            }
+            continue;
+        }
+        if (!(row >> value)) continue;
         if (!std::isfinite(value)) continue;
         if (key == "dark") dark_ = value != 0;
         else if (key == "density") density_ = static_cast<ui::Density>(static_cast<int>(std::clamp(value,0.,2.)));
@@ -69,14 +85,15 @@ Workspace::Workspace() {
     }
 }
 void Workspace::save() const {
-    const auto path = preferences_path();
+    const auto path = preferences_path(report_viewer_);
     if (path.empty()) return;
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(),error);
     if (error) return;
     std::ofstream output(path);
     output << "dark " << dark_ << "\ndensity " << static_cast<int>(density_) << "\ncollapsed " << collapsed_
-           << "\ninspector " << inspector_width_ << "\npage " << saved_page_ << '\n';
+           << "\ninspector " << inspector_width_ << "\npage " << saved_page_
+           << "\nrecordings_folder " << std::quoted(utf8(recordings_folder_)) << '\n';
 }
 bool Workspace::theme_changed() { const bool changed=changed_;if(changed)ui::set_density(density_);changed_=false;return changed; }
 void Workspace::inspector_width(float width) { inspector_width_=std::clamp(width,260.f,640.f);save(); }
@@ -121,7 +138,7 @@ void Workspace::begin(HWND, int& page, const WorkspaceStatus& status, const Work
             ImGui::ColorConvertFloat4ToU32(c.border),1.f*scale);
         ImGui::SameLine(0,20*scale);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(c.accent,"SYSTEM OBSERVABILITY");
+        ImGui::TextColored(c.accent,status.view_only ? "REPORT VIEWER" : "SYSTEM OBSERVABILITY");
     }
     const float search_width=260*scale;
     const float commands_width=ImGui::CalcTextSize("Commands").x+2.f*ImGui::GetStyle().FramePadding.x;
@@ -312,7 +329,7 @@ void Workspace::end() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{12*ui::scale(),2*ui::scale()});
     ImGui::BeginChild("##status",{0,0},ImGuiChildFlags_AlwaysUseWindowPadding,ImGuiWindowFlags_NoScrollbar);
     ui::badge(status_.label.c_str(),status_.tone,status_.tone==ui::Tone::success||status_.tone==ui::Tone::info);
-    ImGui::SameLine();ImGui::TextDisabled("%s",status_.offline?"Historical recording":"Windows counters · 1 s");
+    ImGui::SameLine();ImGui::TextDisabled("%s",status_.view_only ? "Report Viewer · view only" : status_.offline?"Historical recording":"Windows counters · 1 s");
     if(status_.age){ImGui::SameLine();ImGui::TextDisabled("View refreshed %.1f s ago",*status_.age);}
     if(ImGui::GetWindowWidth()>900*ui::scale()){
         ImGui::SameLine();ImGui::TextDisabled("ETW refresh %u ms",status_.refresh_ms);
@@ -352,12 +369,13 @@ void Workspace::palette(int& page,const WorkspaceActions& actions){
     ImGui::SetNextItemWidth(-1);ImGui::InputTextWithHint("##command","Type a destination or action",command_.data(),command_.size());
     for(int i=0;i<7;++i)if(contains(titles[i],command_.data())&&ImGui::Selectable(titles[i])){navigate(page,i);ImGui::CloseCurrentPopup();}
     if(contains("Open recording",command_.data())&&ImGui::Selectable("Open recording  ·  Ctrl+O")){if(actions.open_trace)actions.open_trace();ImGui::CloseCurrentPopup();}
-    if(contains("Connect live capture",command_.data())&&ImGui::Selectable("Connect live capture")){if(actions.connect)actions.connect();ImGui::CloseCurrentPopup();}
+    if(actions.connect&&contains("Start capture",command_.data())&&ImGui::Selectable("Start capture...")){actions.connect();ImGui::CloseCurrentPopup();}
+    if(actions.report_viewer&&contains("Report Viewer",command_.data())&&ImGui::Selectable("Report Viewer...")){actions.report_viewer();ImGui::CloseCurrentPopup();}
     if(command_[0]&&ImGui::Selectable("Search processes for this text")){if(actions.search)actions.search(command_.data());navigate(page,1);ImGui::CloseCurrentPopup();}
     if(ImGui::IsKeyPressed(ImGuiKey_Escape))ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
-void Workspace::settings(HWND owner){
+void Workspace::settings(HWND owner, bool view_only){
     ui::page_heading("Workspace settings","Appearance, density and workspace controls. Saved for your Windows account.");
     ImGui::SeparatorText("Appearance");
     if(ImGui::Checkbox("Dark appearance",&dark_)){changed_=true;save();}
@@ -370,6 +388,16 @@ void Workspace::settings(HWND owner){
     ImGui::SetNextItemWidth(240*ui::scale());
     ImGui::SliderFloat("Inspector width",&inspector_width_,260,640,"%.0f logical px");
     if(ImGui::IsItemDeactivatedAfterEdit())save();
+    ImGui::SeparatorText("Capture recordings");
+    ImGui::BeginDisabled(view_only);
+    ImGui::TextWrapped("Save folder: %s", utf8(recordings_folder_).c_str());
+    if (ImGui::Button("Choose recordings folder...")) {
+        if (const auto folder = choose_folder(owner, recordings_folder_)) { recordings_folder_ = *folder; save(); }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Use Documents default")) { recordings_folder_ = default_recordings_folder(); save(); }
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("Start capture lets you select event categories. Stop capture saves a .titan recording here. System-wide recording requests administrator access.");
     ImGui::SeparatorText("Keyboard");
     ImGui::TextUnformatted("Ctrl+K   Command palette\nCtrl+F   Search processes\nCtrl+O   Open recording\nCtrl+1–5   Switch workspace\nTab / Shift+Tab   Move focus\nEnter / Space   Activate control");
     ImGui::SeparatorText("Layout");
